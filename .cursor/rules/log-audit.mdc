@@ -25,6 +25,10 @@ without being asked. Never stop at "the trades that happened".
 9. Fix everything found (no matter how small) → tests → bump `Src/version.py` → publish →
    commit/push → report Drive paths + SHA256 (see publish-and-sync rule).
 
-After every audit, including the nightly handoff, tell Andrew in chat that it was processed.
-Say the window and whether it produced a code change. If it was not run, say that plainly.
-Do not leave him to infer that a finished handoff file means the audit was reviewed.
+After every audit, tell Andrew in chat that it was processed. Say the window and whether it
+produced a code change.
+
+The Plex PC writes `G:\My Drive\audits\latest-handoff.md` every day, including weekends,
+around 8:00pm ET. If that file was not written today after 8:00pm ET, tell Andrew the
+handoff did not run and which dates are missing, so he can make the Plex PC create it.
+Say this even when he did not ask. Do not review a stale file as if it were tonight.
