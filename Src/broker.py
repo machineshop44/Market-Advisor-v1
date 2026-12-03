@@ -535,6 +535,30 @@ def robinhood_pickle_path(pickle_name=""):
     return os.path.join(os.path.expanduser("~"), ".tokens", f"robinhood{pickle_name}.pickle")
 
 
+def open_equity_sell_ids(orders, ticker: str) -> list[str]:
+    """Open Robinhood equity sell/stop ids for this symbol. Buys are left alone."""
+    want = str(ticker or "").replace("-USD", "").upper().strip()
+    if not want:
+        return []
+    out: list[str] = []
+    for order in orders or []:
+        if not isinstance(order, dict):
+            continue
+        side = str(order.get("side") or "").lower()
+        if side != "sell":
+            continue
+        sym = str(order.get("symbol") or order.get("chain_symbol") or "").upper().strip()
+        inst = order.get("instrument")
+        if not sym and isinstance(inst, dict):
+            sym = str(inst.get("symbol") or "").upper().strip()
+        if sym != want:
+            continue
+        oid = str(order.get("id") or order.get("order_id") or "").strip()
+        if oid and oid not in out:
+            out.append(oid)
+    return out
+
+
 class RobinhoodAdapter(BaseBroker):
     """The Robinhood translation layer."""
     def __init__(self):
@@ -1803,6 +1827,25 @@ class RobinhoodAdapter(BaseBroker):
             return True, "cancelled"
         except Exception as e:
             return False, str(e)
+
+    def cancel_open_equity_sells(self, ticker):
+        """
+        Cancel live RH equity sells and stops for this symbol before an exit.
+
+        A trailing stop holds the share. Selling 1.0 while it is still live
+        returns "Not enough shares," and the name can then be dropped with no fill.
+        """
+        try:
+            orders = r.orders.get_all_open_stock_orders() or []
+        except Exception as e:
+            return 0, str(e)
+        n = 0
+        last = "none"
+        for oid in open_equity_sell_ids(orders, ticker):
+            ok, last = self.cancel_order(oid, is_crypto=False)
+            if ok:
+                n += 1
+        return n, last
 
     def place_protective_stop(self, ticker, asset_type, quantity, entry_price, stop_pct,
                               trail_pct=None):

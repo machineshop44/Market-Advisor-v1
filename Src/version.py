@@ -14,12 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.43.3"
+__version__ = "1.43.4"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Breakouts watch the live tape — actives, gainers, losers, and headlines — "
-    "so any US name in play can be scored. The fee and the advisor still decide the buy"
+    "A 1-share Robinhood exit cancels the live stop first. "
+    "If the sell still fails, the name stays until a later live read shows it is gone"
 )
 
 

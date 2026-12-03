@@ -3555,8 +3555,24 @@ class MarketAdvisorGUI(QMainWindow):
                 avg_before=avg_before, full_exit=fully_exited,
             )
             return status
-        # Live: cancel protective first so reserved shares can sell
+        # Live: cancel protective first so reserved shares can sell.
+        # A 1-share RH trailing stop is not always in the local map after a restart.
+        # Cancel the live sell/stop too, or the exit fails with "Not enough shares."
         self._cancel_protective_stop(broker_name, ticker, asset_type)
+        if broker_name == "Robinhood" and not is_crypto_pre:
+            rh = self.brokers.get("Robinhood")
+            if rh and hasattr(rh, "cancel_open_equity_sells"):
+                try:
+                    n_can, _msg = rh.cancel_open_equity_sells(ticker)
+                    if n_can:
+                        self.log_event(
+                            f"[Robinhood] Cancel live sell/stop [{ticker}] "
+                            f"before exit ({n_can})"
+                        )
+                except Exception as e:
+                    self.log_event(
+                        f"[Robinhood] Cancel live sell/stop error [{ticker}]: {e}"
+                    )
         sell_kwargs = {
             "market_hours": market_hours,
             "allow_fractional": allow_fractional,
@@ -16061,6 +16077,15 @@ class MarketAdvisorGUI(QMainWindow):
                     continue
                 if self._had_ma_sell_recent(broker, tick, recent_rows=recent_sells):
                     continue
+                # A failed exit can hide the share behind a stop. That is not a close.
+                try:
+                    from activity_log_util import sell_fail_should_skip
+                    if sell_fail_should_skip(
+                        getattr(self, "_sell_fail_backoff", None), broker, tick,
+                    ):
+                        continue
+                except Exception:
+                    pass
                 try:
                     journal.log_trade({
                         "broker": broker,
@@ -17595,6 +17620,16 @@ class MarketAdvisorGUI(QMainWindow):
             except Exception:
                 local_ticks = []
             ghosts = br.ghost_local_tickers(held, local_ticks)
+            # A sell that just failed ("not enough shares") is not proof the
+            # shares are gone. Do not start a ghost drop or a day-trade count.
+            try:
+                from activity_log_util import sell_fail_should_skip
+                ghosts = [
+                    t for t in ghosts
+                    if not sell_fail_should_skip(self._sell_fail_backoff, broker_name, t)
+                ]
+            except Exception:
+                pass
             # Only a live book can prove the shares are gone. A disconnected
             # broker or a single-broker view has no rows for the others, and
             # treating that hole as a fill would invent a day trade.
