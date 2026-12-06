@@ -465,6 +465,44 @@ def buy_fail_should_skip(store, broker, ticker, *, now=None, ttl_sec=900):
     return True
 
 
+def missing_price_session_key(broker, ticker, *, session_day: str = "") -> tuple:
+    return (str(broker), str(ticker).upper(), str(session_day or ""))
+
+
+def note_missing_price_miss(
+    store,
+    broker,
+    ticker,
+    *,
+    session_day: str = "",
+    miss_limit: int = 3,
+    now=None,
+) -> tuple[bool, int]:
+    """
+    Count missing/stale live-price misses. After miss_limit, cool for the session.
+    Returns (cooled, miss_count).
+    """
+    import time
+    if not isinstance(store, dict):
+        raise TypeError("store must be a dict")
+    key = missing_price_session_key(broker, ticker, session_day=session_day)
+    ts_now = float(now if now is not None else time.time())
+    entry = store.get(key) or {}
+    if entry.get("cooled"):
+        return True, int(entry.get("misses") or miss_limit)
+    misses = int(entry.get("misses") or 0) + 1
+    cooled = misses >= max(1, int(miss_limit or 3))
+    store[key] = {"misses": misses, "cooled": cooled, "ts": ts_now}
+    return cooled, misses
+
+
+def missing_price_cooled(store, broker, ticker, *, session_day: str = "") -> bool:
+    if not isinstance(store, dict):
+        return False
+    entry = store.get(missing_price_session_key(broker, ticker, session_day=session_day)) or {}
+    return bool(entry.get("cooled"))
+
+
 def record_buy_fail_backoff(store, broker, ticker, status, *, now=None, ttl_sec=900):
     """Record a transient buy failure; return (already_recorded, note_or_none)."""
     import time

@@ -1,13 +1,13 @@
 """
-Pattern Day Trader (PDT) guard for sub-$25k equity accounts.
+Day-trade / cash-settlement guard for small equity accounts.
 
-FINRA-style: 4+ day trades in 5 business days on a margin account under $25k
-can flag / restrict the account. Crypto is excluded.
+FINRA Regulatory Notice 26-10 (effective June 4, 2026) retired the pattern-day-trader
+count and the $25k minimum. Robinhood removed day-trade restrictions June 4; E*TRADE
+June 9. The legacy 3-in-5 count is OFF by default (`pdt_guard_enabled` / count gates).
+Cash accounts still cannot buy with unsettled sale proceeds (T+1) — that check is on.
 
-A day trade = buy + sell (full or partial close) of the same equity on the same
-equity trade date. That date rolls at 20:00 ET for Robinhood and E*TRADE.
-Sunday 20:00 through Monday 20:00 is Monday. Crypto is excluded. A raw Sunday
-calendar date is not a business day.
+A day trade = buy + sell of the same equity on the same equity trade date (rolls 20:00 ET).
+Crypto is excluded from count and from cash-settlement tracking.
 """
 from __future__ import annotations
 
@@ -26,10 +26,12 @@ _STATE_NAME = "pdt_day_trades.json"
 _buys: dict[str, list[dict[str, Any]]] = {}  # key broker|TICKER -> [{day, ts, qty}]
 _day_trades: list[dict[str, Any]] = []
 _rebuy_until: dict[str, float] = {}  # key broker|TICKER -> until ts (persisted)
+_unsettled: list[dict[str, Any]] = []  # equity sale proceeds awaiting T+1
 _loaded = False
 
 DEFAULT_EQUITY_THRESHOLD = 25000.0
 DEFAULT_MAX_DAY_TRADES = 3
+DEFAULT_CASH_SETTLEMENT_EQUITY = 2000.0  # RH margin minimum — below = treat as cash
 
 
 def _et_now(ts: Optional[float] = None) -> datetime:
@@ -57,7 +59,7 @@ def _state_path() -> str:
 
 
 def load(force: bool = False) -> None:
-    global _buys, _day_trades, _rebuy_until, _loaded
+    global _buys, _day_trades, _rebuy_until, _unsettled, _loaded
     if _loaded and not force:
         return
     path = _state_path()
@@ -73,10 +75,11 @@ def load(force: bool = False) -> None:
                 for k, v in rebuy_raw.items()
                 if v is not None
             }
+            _unsettled = list(raw.get("unsettled") or [])
         else:
-            _buys, _day_trades, _rebuy_until = {}, [], {}
+            _buys, _day_trades, _rebuy_until, _unsettled = {}, [], {}, []
     except Exception:
-        _buys, _day_trades, _rebuy_until = {}, [], {}
+        _buys, _day_trades, _rebuy_until, _unsettled = {}, [], {}, []
     _loaded = True
 
 
@@ -88,6 +91,7 @@ def save(*, now: Optional[float] = None) -> None:
     dead = [k for k, until in list(_rebuy_until.items()) if float(until or 0) <= ts_now]
     for k in dead:
         _rebuy_until.pop(k, None)
+    _prune_unsettled(now=ts_now)
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
@@ -96,6 +100,7 @@ def save(*, now: Optional[float] = None) -> None:
                     "buys": _buys,
                     "day_trades": _day_trades[-200:],
                     "rebuy_until": _rebuy_until,
+                    "unsettled": _unsettled[-200:],
                 },
                 f,
                 indent=2,
@@ -108,6 +113,147 @@ def save(*, now: Optional[float] = None) -> None:
             )
         except Exception:
             pass
+
+
+def count_gates_enabled(settings: Optional[dict] = None) -> bool:
+    """Legacy 3-in-5 day-trade count — OFF after RN 26-10 unless explicitly re-enabled."""
+    s = settings or {}
+    return bool(s.get("pdt_guard_enabled", False))
+
+
+def cash_settlement_applies(equity: float, settings: Optional[dict] = None) -> bool:
+    """True for cash-like books that cannot spend unsettled equity sale proceeds."""
+    s = settings or {}
+    if not bool(s.get("cash_settlement_guard", True)):
+        return False
+    try:
+        thresh = float(
+            s.get("cash_settlement_equity_threshold", DEFAULT_CASH_SETTLEMENT_EQUITY)
+            or DEFAULT_CASH_SETTLEMENT_EQUITY
+        )
+    except (TypeError, ValueError):
+        thresh = DEFAULT_CASH_SETTLEMENT_EQUITY
+    try:
+        eq = float(equity or 0)
+    except (TypeError, ValueError):
+        eq = 0.0
+    if eq <= 0:
+        return True
+    return eq < thresh
+
+
+def _next_settle_day(trade_day: str) -> str:
+    """T+1 business day after the equity trade date key."""
+    try:
+        cur = datetime.strptime(trade_day, "%Y-%m-%d") + timedelta(days=1)
+    except Exception:
+        return trade_day
+    for _ in range(10):
+        if cur.weekday() < 5:
+            try:
+                from market_calendar import is_equity_session_day
+                if is_equity_session_day(cur.date()):
+                    return cur.strftime("%Y-%m-%d")
+            except Exception:
+                return cur.strftime("%Y-%m-%d")
+        cur += timedelta(days=1)
+    return cur.strftime("%Y-%m-%d")
+
+
+def _prune_unsettled(*, now: Optional[float] = None) -> None:
+    global _unsettled
+    today = _day_key(now)
+    keep = []
+    for row in _unsettled:
+        settle = str(row.get("settle_day") or "")
+        if settle and settle > today:
+            keep.append(row)
+    _unsettled = keep
+
+
+def record_unsettled_sale(
+    broker: str,
+    *,
+    dollars: float,
+    is_crypto: bool = False,
+    ts: Optional[float] = None,
+) -> None:
+    """Track equity sale proceeds until T+1 settlement (cash accounts)."""
+    if is_crypto:
+        return
+    try:
+        amt = float(dollars or 0.0)
+    except (TypeError, ValueError):
+        amt = 0.0
+    if amt <= 0:
+        return
+    load()
+    day = _day_key(ts)
+    _unsettled.append(
+        {
+            "broker": str(broker),
+            "dollars": amt,
+            "trade_day": day,
+            "settle_day": _next_settle_day(day),
+            "ts": float(ts or time.time()),
+        }
+    )
+    save(now=ts)
+
+
+def unsettled_dollars(broker: Optional[str] = None, *, now: Optional[float] = None) -> float:
+    load()
+    _prune_unsettled(now=now)
+    total = 0.0
+    for row in _unsettled:
+        if broker and str(row.get("broker")) != str(broker):
+            continue
+        try:
+            total += float(row.get("dollars") or 0.0)
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def may_buy_with_settled_cash(
+    broker: str,
+    dollars: float,
+    *,
+    buying_power: float,
+    equity: float,
+    settings: Optional[dict] = None,
+    is_crypto: bool = False,
+    now: Optional[float] = None,
+) -> tuple[bool, str]:
+    """
+    Block equity buys that would spend unsettled sale proceeds on cash-like books.
+    Crypto always allowed. Margin-sized books (>= threshold) skip this gate.
+    """
+    if is_crypto:
+        return True, ""
+    if not cash_settlement_applies(equity, settings):
+        return True, ""
+    try:
+        need = float(dollars or 0.0)
+    except (TypeError, ValueError):
+        need = 0.0
+    if need <= 0:
+        return True, ""
+    try:
+        bp = float(buying_power or 0.0)
+    except (TypeError, ValueError):
+        bp = 0.0
+    pending = unsettled_dollars(broker, now=now)
+    # Trust broker BP as settled (RH/ET cash BP already excludes T+1). Do not
+    # subtract our ledger again — that double-counted and blocked good buys.
+    # Ledger still feeds the PDT chip / snapshot for visibility.
+    if need > bp + 0.05:
+        extra = f" (${pending:.2f} T+1 on ledger)" if pending > 0 else ""
+        return (
+            False,
+            f"settled cash — need ${need:.2f}, available ~${bp:.2f}{extra}",
+        )
+    return True, ""
 
 
 def _bk(broker: str, ticker: str) -> str:
@@ -216,9 +362,10 @@ def would_be_day_trade(broker: str, ticker: str, *, ts: Optional[float] = None) 
 
 
 def pdt_applies(equity: float, settings: Optional[dict] = None) -> bool:
-    s = settings or {}
-    if not bool(s.get("pdt_guard_enabled", True)):
+    """Legacy count gates only — OFF unless pdt_guard_enabled is explicitly True."""
+    if not count_gates_enabled(settings):
         return False
+    s = settings or {}
     try:
         thresh = float(s.get("pdt_equity_threshold", DEFAULT_EQUITY_THRESHOLD) or DEFAULT_EQUITY_THRESHOLD)
     except (TypeError, ValueError):
@@ -438,8 +585,9 @@ def snapshot(broker: Optional[str] = None, *, equity: float = 0, settings: Optio
     gate_used = max(used, local_used) if source == "broker" else local_used
     cap = max_day_trades(settings)
     applies = pdt_applies(equity, settings)
+    unsettled = unsettled_dollars(broker)
     return {
-        "enabled": bool((settings or {}).get("pdt_guard_enabled", True)),
+        "enabled": count_gates_enabled(settings),
         "applies": applies,
         "day_trades": gate_used,
         "max": cap,
@@ -448,6 +596,8 @@ def snapshot(broker: Optional[str] = None, *, equity: float = 0, settings: Optio
         "source": source,
         "local_day_trades": local_used,
         "broker_day_trades": used if source == "broker" else None,
+        "unsettled_dollars": unsettled,
+        "cash_settlement": cash_settlement_applies(equity, settings),
     }
 
 

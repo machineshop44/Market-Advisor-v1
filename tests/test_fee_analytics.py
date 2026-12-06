@@ -22,7 +22,7 @@ class FeeAnalyticsTests(unittest.TestCase):
         self.assertLess(rh, cb)
         self.assertLess(rh, rh_c)
         self.assertAlmostEqual(rh_c, 0.019, places=4)  # 0.95% × 2
-        self.assertAlmostEqual(cb, 0.024, places=4)  # Intro 1 taker 1.2% × 2
+        self.assertAlmostEqual(cb, 0.018, places=4)  # US Intro taker 0.9% × 2
         self.assertAlmostEqual(
             scoring.estimate_fee_dollars(1000, "COINBASE", "BTC", "cryptocurrency"),
             1000 * cb,
@@ -411,24 +411,24 @@ class FeeAnalyticsTests(unittest.TestCase):
         )
 
     def test_cb_intro1_taker_one_way_and_exit_floor(self):
-        # Andrew screenshot: Intro 1 spot taker 1.20% (30d vol ~$267) — not Advanced 0.60%
+        # US Intro Sep 16 2026: spot taker 0.90% — not maker 0.50%
         self.assertAlmostEqual(scoring.MIN_PROFIT_OVER_FEES_PCT, 0.01)
         self.assertAlmostEqual(
-            scoring._FEE_ONE_WAY_PCT["COINBASE"], 0.0120, places=4
+            scoring._FEE_ONE_WAY_PCT["COINBASE"], 0.0090, places=4
         )
         self.assertAlmostEqual(
             scoring.estimate_round_trip_fee_pct("COINBASE", "ETH", "cryptocurrency"),
-            0.024,
+            0.018,
             places=4,
         )
         self.assertAlmostEqual(
             scoring.min_profit_exit_roi_pct("COINBASE", "ETH", "cryptocurrency"),
-            0.024 + scoring.MIN_PROFIT_OVER_FEES_PCT,  # 3.4%
+            0.018 + scoring.MIN_PROFIT_OVER_FEES_PCT,  # 2.8%
             places=4,
         )
         fees = scoring.resolve_exit_fees("COINBASE", "ETH", "cryptocurrency")
         for key in ("ttp_arm", "time_green_roi", "time_30m_target", "time_60m_target"):
-            self.assertGreaterEqual(float(fees[key]), 0.034 - 1e-12, msg=key)
+            self.assertGreaterEqual(float(fees[key]), 0.028 - 1e-12, msg=key)
 
     def test_etrade_equity_one_way_and_exit_floor(self):
         # Andrew E*TRADE schedule: $0 commission stocks/ETFs; Est. keeps 10 bps friction.

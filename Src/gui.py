@@ -303,10 +303,16 @@ def load_settings():
         "advisor_ai_auto_apply_approve": True,
         "advisor_ai_auto_apply_local_fallback": False,
         "session_size_curve_enabled": True,
-        "pdt_guard_enabled": True,
+        # RN 26-10 retired the PDT count (Jun 2026). Off unless re-enabled.
+        "pdt_guard_enabled": False,
         "pdt_max_day_trades": 3,
         "pdt_equity_threshold": 25000.0,
         "pdt_rebuy_cooldown_minutes": 90,
+        "cash_settlement_guard": True,
+        "cash_settlement_equity_threshold": 2000.0,
+        "equity_event_entry_block": True,
+        "equity_premarket_volume_check": True,
+        "missing_price_miss_limit": 3,
         "consecutive_loss_guard": True,
         "consecutive_loss_max": 3,
         "consecutive_loss_pause_minutes": 45,
@@ -400,6 +406,22 @@ def load_settings():
                     defaults["onboarding_complete"] = True
                 elif data.get("first_run_done") and not data.get("onboarding_complete"):
                     defaults["onboarding_complete"] = True
+                # One-shot: retire legacy PDT count after RN 26-10; turn on cash T+1 guard.
+                if not data.get("_pdt_count_retired_144"):
+                    defaults["pdt_guard_enabled"] = False
+                    defaults["cash_settlement_guard"] = True
+                    defaults["_pdt_count_retired_144"] = True
+                    try:
+                        with open(CONFIG_FILE, "w") as wf:
+                            payload = dict(defaults)
+                            try:
+                                import credentials as _cred
+                                payload = _cred.scrub_settings_for_disk(payload)
+                            except Exception:
+                                pass
+                            json.dump(payload, wf, indent=4)
+                    except Exception:
+                        pass
         except Exception:
             pass
             
@@ -3379,6 +3401,15 @@ class MarketAdvisorGUI(QMainWindow):
                 broker_name, ticker, is_crypto=is_c, qty=float(shares_val or 0),
                 force=urgent,
             )
+            try:
+                px = float(price or 0.0)
+                qty = float(shares_val or 0.0)
+                if (not is_c) and px > 0 and qty > 0:
+                    pdt.record_unsettled_sale(
+                        broker_name, dollars=px * qty, is_crypto=False,
+                    )
+            except Exception:
+                pass
             if was_dt:
                 self.log_event(
                     f"[{broker_name}] PDT day-trade counted [{ticker}] "
@@ -11833,15 +11864,16 @@ class MarketAdvisorGUI(QMainWindow):
         )
         form_layout.addWidget(self.daily_loss_flatten_chk)
 
-        # Peer day-trader rails (small BP): PDT + consecutive-loss pause + session size curve
+        # Legacy day-trade count (OFF after RN 26-10). Cash T+1 unsettled guard stays on.
         self.pdt_guard_chk = QCheckBox(
-            "PDT guard — block 4th same-day equity exit when equity < $25k"
+            "Legacy PDT day-trade count — block 4th same-day equity exit (off after Jun 2026)"
         )
-        self.pdt_guard_chk.setChecked(bool(self.settings.get("pdt_guard_enabled", True)))
+        self.pdt_guard_chk.setChecked(bool(self.settings.get("pdt_guard_enabled", False)))
         self.pdt_guard_chk.setToolTip(
-            "FINRA-style 3 day trades / 5 sessions for sub-$25k margin accounts. "
-            "Hard-stop / EOD flatten always allowed. Crypto excluded. "
-            "Keep on until your broker fully migrates off PDT (phased through 2027)."
+            "FINRA RN 26-10 retired the pattern-day-trader count on June 4, 2026. "
+            "Leave this off. Cash accounts still block buys that spend unsettled "
+            "equity sale proceeds (T+1). Rebuy cool-down after a same-day exit stays. "
+            "Hard-stop / EOD flatten always allowed. Crypto excluded."
         )
         form_layout.addWidget(self.pdt_guard_chk)
         pdt_row = QHBoxLayout()
@@ -15984,11 +16016,32 @@ class MarketAdvisorGUI(QMainWindow):
                 except Exception:
                     pass
                 try:
-                    journal.log_trade({
+                    # Only journal an outside close when this cycle still has a live price.
+                    # No guessed close. Tag edge_exclude so crypto edge multiplier ignores it.
+                    live_px = 0.0
+                    try:
+                        br = self.brokers.get(broker)
+                        if br:
+                            live_px = float(br.get_live_price(tick) or 0.0) or 0.0
+                    except Exception:
+                        live_px = 0.0
+                    if live_px <= 0:
+                        self.log_event(
+                            f"[{broker}] External sell seen — {tick} "
+                            f"(was {prev_sh:.4g} sh) — no live price, not journaled"
+                        )
+                        continue
+                    avg = 0.0
+                    try:
+                        avg = float(self._avg_cost_for(broker, tick) or 0.0)
+                    except Exception:
+                        avg = 0.0
+                    entry = {
                         "broker": broker,
                         "side": "SELL",
                         "ticker": tick,
                         "qty": prev_sh,
+                        "price": live_px,
                         "status": "External",
                         "reason": (
                             "Position closed outside Market Advisor "
@@ -15996,10 +16049,17 @@ class MarketAdvisorGUI(QMainWindow):
                         ),
                         "paper": bool(self.paper_mode),
                         "engine": "EXTERNAL",
-                    })
+                        "edge_exclude": True,
+                    }
+                    if avg > 0:
+                        try:
+                            entry["roi_net"] = round((live_px - avg) / avg, 6)
+                        except Exception:
+                            pass
+                    journal.log_trade(entry)
                     self.log_event(
                         f"[{broker}] External sell logged — {tick} "
-                        f"(was {prev_sh:.4g} sh, not in MA journal)"
+                        f"(was {prev_sh:.4g} sh @ ${live_px:.4g}, not in MA path)"
                     )
                 except Exception:
                     pass
@@ -19361,6 +19421,28 @@ class MarketAdvisorGUI(QMainWindow):
                 if tag is not None:
                     row["news_catalyst"] = bool(tag)
             journal_mod.log_decision(row)
+            # Shadow book: score→outcome study (no fee-bar change until edge shows).
+            # Only when caller already has a unit price — never re-quote on SKIP spam.
+            try:
+                act = str(row.get("action") or "").upper()
+                if act in ("BUY", "BUY_WORKING", "SKIP", "PROPOSE", "RANK"):
+                    try:
+                        px = float(row.get("price") or 0.0)
+                    except (TypeError, ValueError):
+                        px = 0.0
+                    if px > 0 and row.get("ticker"):
+                        import shadow_book as _sb
+                        _sb.record_decision(
+                            broker=str(row.get("broker") or ""),
+                            ticker=str(row.get("ticker") or ""),
+                            action=act,
+                            score=row.get("score"),
+                            price=px,
+                            is_crypto=bool(row.get("is_crypto")),
+                            reason=str(row.get("reason") or ""),
+                        )
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -20326,13 +20408,49 @@ class MarketAdvisorGUI(QMainWindow):
                 break
 
             # Fresh live price — reject missing/stale quotes (no buy on blind data)
+            try:
+                from activity_log_util import missing_price_cooled, note_missing_price_miss
+                from market_calendar import equity_trade_date
+                sess_day = equity_trade_date(self._now_et()).strftime("%Y-%m-%d")
+            except Exception:
+                missing_price_cooled = None
+                note_missing_price_miss = None
+                sess_day = ""
+            miss_store = getattr(self, "_missing_price_misses", None)
+            if miss_store is None:
+                self._missing_price_misses = {}
+                miss_store = self._missing_price_misses
+            if missing_price_cooled and missing_price_cooled(
+                miss_store, broker_name, ticker, session_day=sess_day,
+            ):
+                execute_skips.append(f"{ticker}: missing/stale live price (session cool-down)")
+                continue
             live = 0.0
             try:
                 live = float(broker.get_live_price(ticker) if broker else 0.0) or 0.0
             except Exception:
                 live = 0.0
             if live <= 0:
-                notes.append(f"[{broker_name}] Skipped [{ticker}]: missing/stale live price")
+                cooled = False
+                misses = 0
+                try:
+                    lim = int(self.settings.get("missing_price_miss_limit", 3) or 3)
+                    if note_missing_price_miss:
+                        cooled, misses = note_missing_price_miss(
+                            miss_store, broker_name, ticker,
+                            session_day=sess_day, miss_limit=lim,
+                        )
+                except Exception:
+                    cooled, misses = False, 0
+                if cooled:
+                    self._throttled_buy_skip_note(
+                        notes, broker_name, f"misspx_{tu}",
+                        f"[{broker_name}] {ticker}: missing/stale live price "
+                        f"{misses}× — cooled for this session",
+                        cooldown_sec=3600,
+                    )
+                else:
+                    notes.append(f"[{broker_name}] Skipped [{ticker}]: missing/stale live price")
                 execute_skips.append(f"{ticker}: missing/stale live price")
                 continue
             price = live
@@ -20543,6 +20661,44 @@ class MarketAdvisorGUI(QMainWindow):
                     self._log_decision(
                         broker=broker_name, ticker=ticker, action="SKIP",
                         score=cand_score, reason="opening_range",
+                        posture=posture, open_count=open_count, max_open=max_positions,
+                        is_crypto=False, regime_ok=True,
+                    )
+                    continue
+                ev_blk, ev_why = _auto_cycle.equity_event_entry_block(
+                    now_et=self._now_et(), settings=self.settings,
+                )
+                if ev_blk:
+                    self._throttled_buy_skip_note(
+                        notes, broker_name, f"event_{tu}",
+                        f"[{broker_name}] Skipped [{ticker}]: {ev_why}",
+                        cooldown_sec=900,
+                    )
+                    execute_skips.append(f"{ticker}: event window")
+                    self._log_decision(
+                        broker=broker_name, ticker=ticker, action="SKIP",
+                        score=cand_score, reason=f"event:{ev_why}",
+                        posture=posture, open_count=open_count, max_open=max_positions,
+                        is_crypto=False, regime_ok=True,
+                    )
+                    continue
+                try:
+                    sess_lbl = str(self.get_equity_session_info().get("label") or "")
+                except Exception:
+                    sess_lbl = ""
+                q_ok, q_why = _auto_cycle.equity_premarket_quote_ok(
+                    ticker, session_label=sess_lbl, settings=self.settings,
+                )
+                if not q_ok:
+                    self._throttled_buy_skip_note(
+                        notes, broker_name, f"pmvol_{tu}",
+                        f"[{broker_name}] Skipped [{ticker}]: {q_why}",
+                        cooldown_sec=600,
+                    )
+                    execute_skips.append(f"{ticker}: premarket quote")
+                    self._log_decision(
+                        broker=broker_name, ticker=ticker, action="SKIP",
+                        score=cand_score, reason="premarket_quote",
                         posture=posture, open_count=open_count, max_open=max_positions,
                         is_crypto=False, regime_ok=True,
                     )
@@ -20980,6 +21136,35 @@ class MarketAdvisorGUI(QMainWindow):
                     )
                     break
 
+                # Cash books: T+1 unsettled equity sale proceeds are not spendable.
+                if (not is_crypto) and (not scale_in) and float(row_dollars or 0) > 0:
+                    try:
+                        import pdt_guard as _pdt_cash
+                        ok_cash, why_cash = _pdt_cash.may_buy_with_settled_cash(
+                            broker_name,
+                            float(row_dollars or 0),
+                            buying_power=float(bp or 0),
+                            equity=float(equity or 0),
+                            settings=self.settings,
+                            is_crypto=False,
+                        )
+                        if not ok_cash:
+                            self._throttled_buy_skip_note(
+                                notes, broker_name, f"unsettle_{tu}",
+                                f"[{broker_name}] Skipped [{ticker}]: {why_cash}",
+                                cooldown_sec=900,
+                            )
+                            execute_skips.append(f"{ticker}: unsettled cash")
+                            self._log_decision(
+                                broker=broker_name, ticker=ticker, action="SKIP",
+                                score=cand_score, reason=f"unsettled:{why_cash}",
+                                posture=posture, open_count=open_count, max_open=max_positions,
+                                is_crypto=False, regime_ok=True,
+                            )
+                            continue
+                    except Exception:
+                        pass
+
                 # FinRL: don't spray thin crypto tickets when edge ≪ ~2% RT
                 if is_crypto and (not scale_in):
                     ok_thin, why_thin = crypto_new_entry_ok(
@@ -21241,6 +21426,7 @@ class MarketAdvisorGUI(QMainWindow):
                     reason=("scale_in" if scale_in else "entry") + (f":{status}" if not filled else ""),
                     posture=posture,
                     dollars=float(spent or row_dollars or 0),
+                    price=float(price or 0),
                     open_count=open_count, max_open=max_positions,
                     is_crypto=is_crypto, regime_ok=True,
                 )
@@ -22154,6 +22340,17 @@ class MarketAdvisorGUI(QMainWindow):
 
     def run_portfolio_cycle(self):
         """Load+score one broker's holdings in one job; execute sells separately."""
+        try:
+            import shadow_book as _sb
+            n = _sb.fill_due(max_fill=8)
+            if n:
+                self._throttled_log(
+                    "shadow_book_fill",
+                    f"[SHADOW] Filled {n} decision outcome(s) (1h/4h forward)",
+                    cooldown_sec=1800,
+                )
+        except Exception:
+            pass
         broker = self.cycle_broker_name
         if self._is_broker_auto_trading(broker):
             self._set_engine_banner(f"🤖 📊 [{broker}] PORTFOLIO — load + score...", "#00897B")

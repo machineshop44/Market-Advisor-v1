@@ -8,6 +8,7 @@ import os
 import sys
 import unittest
 from datetime import datetime
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "Src"))
@@ -71,7 +72,8 @@ class TestPdtEntryGuard(unittest.TestCase):
 
     def test_blocks_when_slots_exhausted(self):
         settings = {"pdt_guard_enabled": True, "pdt_max_day_trades": 3, "pdt_equity_threshold": 25000}
-        day = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+        # Pin a weekday trade date — Sunday calendar keys are outside the 5-business-day window.
+        day = "2026-12-04"
         for i in range(3):
             pdt._day_trades.append({
                 "broker": "Robinhood",
@@ -79,9 +81,10 @@ class TestPdtEntryGuard(unittest.TestCase):
                 "day": day,
                 "ts": 1.0,
             })
-        ok, why = pdt.may_open_equity_buy(
-            "Robinhood", "NEW", equity=200.0, settings=settings, is_crypto=False,
-        )
+        with mock.patch.object(pdt, "_day_key", return_value=day):
+            ok, why = pdt.may_open_equity_buy(
+                "Robinhood", "NEW", equity=200.0, settings=settings, is_crypto=False,
+            )
         self.assertFalse(ok)
         self.assertIn("PDT entry", why)
         ok_c, _ = pdt.may_open_equity_buy(

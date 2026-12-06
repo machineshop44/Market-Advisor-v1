@@ -118,20 +118,29 @@ def _pdt_state(buys, day_trades):
     )
 
 
+_PDT_ON = {"pdt_guard_enabled": True, "pdt_max_day_trades": 3, "pdt_equity_threshold": 25000}
+
+
 def test_pdt_reserves_slots_for_names_opened_today():
     today = pdt_guard._day_key()
     buys = {"Robinhood|AMD": [{"day": today, "ts": time.time(), "qty": 1}]}
     trades = [{"broker": "Robinhood", "ticker": "X", "day": today}] * 2
     with _pdt_state(buys, trades), mock.patch.object(pdt_guard, "_gate_day_trade_count", return_value=2):
-        ok, why = pdt_guard.may_open_equity_buy("Robinhood", "NVDA", equity=5000.0)
+        ok, why = pdt_guard.may_open_equity_buy(
+            "Robinhood", "NVDA", equity=5000.0, settings=_PDT_ON,
+        )
         assert not ok and "reserved" in why
-        ok_same, _ = pdt_guard.may_open_equity_buy("Robinhood", "AMD", equity=5000.0)
+        ok_same, _ = pdt_guard.may_open_equity_buy(
+            "Robinhood", "AMD", equity=5000.0, settings=_PDT_ON,
+        )
         assert ok_same
 
 
 def test_pdt_allows_entry_when_stop_slot_is_free():
     with _pdt_state({}, []), mock.patch.object(pdt_guard, "_gate_day_trade_count", return_value=2):
-        ok, _ = pdt_guard.may_open_equity_buy("Robinhood", "NVDA", equity=5000.0)
+        ok, _ = pdt_guard.may_open_equity_buy(
+            "Robinhood", "NVDA", equity=5000.0, settings=_PDT_ON,
+        )
         assert ok
 
 
@@ -147,6 +156,9 @@ def test_broker_loss_limit_scales_to_broker_equity():
 # --- No averaging down -------------------------------------------------------
 
 def test_scale_in_refuses_losing_position():
+    # Clear shared cooldown left by earlier tests in this module.
+    for bid in list(getattr(scoring, "_scale_in_last_ts", {}) or {}):
+        scoring._scale_in_last_ts[bid].pop("AAPL", None)
     with mock.patch.object(scoring, "get_scale_in_params", return_value={
         "allow_scale_in": True, "scale_in_size_frac": 0.5, "scale_in_max_adds": 1,
         "scale_in_roi_min": -0.03, "scale_in_roi_max": 0.05, "scale_in_near_pct": 0.02,

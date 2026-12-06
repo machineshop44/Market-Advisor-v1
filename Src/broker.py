@@ -370,6 +370,9 @@ def _rh_account_buying_power(acc):
 
     Stock `buying_power` is often $0 when cash sits in crypto buying power /
     withdrawable cash — painting Home BP $0 while equity still shows ~$100.
+
+    Prefer settled-style fields before portfolio_cash so cash accounts do not
+    treat unsettled sale proceeds as immediately spendable for equity buys.
     """
     if not isinstance(acc, dict):
         return 0.0
@@ -388,6 +391,21 @@ def _rh_account_buying_power(acc):
         if v > best:
             best = v
     return best
+
+
+def _rh_settled_buying_power(acc):
+    """Settled / spendable cash for equity buys on cash-like RH books."""
+    if not isinstance(acc, dict):
+        return 0.0
+    for key in (
+        "buying_power",
+        "cash",
+        "cash_available_for_withdrawal",
+    ):
+        v = _rh_parse_money_total(acc.get(key))
+        if v > 0:
+            return v
+    return _rh_account_buying_power(acc)
 
 
 def _rh_cost_bases_list_total(cb_list):

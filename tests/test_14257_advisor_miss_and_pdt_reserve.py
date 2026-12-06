@@ -31,10 +31,13 @@ def test_pdt_guard_parks_advisor_an_hour():
     assert spec == (3600.0, "pdt_guard")
 
 
+_COUNT_ON = {"pdt_guard_enabled": True, "pdt_max_day_trades": 3, "pdt_equity_threshold": 25000}
+
+
 def test_reserve_blocks_small_gain_on_last_slot(monkeypatch):
     _patch(monkeypatch)
     hold, why = pdt_guard.reserve_last_day_trade(
-        "Robinhood", "SNAP", equity=66.0, settings={}, roi_pct=0.61, has_broker_stop=True,
+        "Robinhood", "SNAP", equity=66.0, settings=_COUNT_ON, roi_pct=0.61, has_broker_stop=True,
     )
     assert hold and "last day-trade slot" in why
 
@@ -42,33 +45,34 @@ def test_reserve_blocks_small_gain_on_last_slot(monkeypatch):
 def test_reserve_allows_big_gain(monkeypatch):
     _patch(monkeypatch)
     assert not pdt_guard.reserve_last_day_trade(
-        "Robinhood", "SNAP", equity=66.0, settings={}, roi_pct=1.8, has_broker_stop=True,
+        "Robinhood", "SNAP", equity=66.0, settings=_COUNT_ON, roi_pct=1.8, has_broker_stop=True,
     )[0]
 
 
 def test_reserve_needs_broker_stop_and_roi(monkeypatch):
     _patch(monkeypatch)
     assert not pdt_guard.reserve_last_day_trade(
-        "Robinhood", "SNAP", equity=66.0, settings={}, roi_pct=0.6, has_broker_stop=False,
+        "Robinhood", "SNAP", equity=66.0, settings=_COUNT_ON, roi_pct=0.6, has_broker_stop=False,
     )[0]
     assert not pdt_guard.reserve_last_day_trade(
-        "Robinhood", "SNAP", equity=66.0, settings={}, roi_pct=None, has_broker_stop=True,
+        "Robinhood", "SNAP", equity=66.0, settings=_COUNT_ON, roi_pct=None, has_broker_stop=True,
     )[0]
 
 
 def test_reserve_only_on_last_slot(monkeypatch):
     _patch(monkeypatch, used=1)
     assert not pdt_guard.reserve_last_day_trade(
-        "Robinhood", "SNAP", equity=66.0, settings={}, roi_pct=0.6, has_broker_stop=True,
+        "Robinhood", "SNAP", equity=66.0, settings=_COUNT_ON, roi_pct=0.6, has_broker_stop=True,
     )[0]
 
 
 def test_reserve_off_above_threshold_or_setting(monkeypatch):
     _patch(monkeypatch)
     assert not pdt_guard.reserve_last_day_trade(
-        "Robinhood", "SNAP", equity=30000.0, settings={}, roi_pct=0.6, has_broker_stop=True,
+        "Robinhood", "SNAP", equity=30000.0, settings=_COUNT_ON, roi_pct=0.6, has_broker_stop=True,
     )[0]
     assert not pdt_guard.reserve_last_day_trade(
-        "Robinhood", "SNAP", equity=66.0, settings={"pdt_last_slot_min_roi_pct": 0},
+        "Robinhood", "SNAP", equity=66.0,
+        settings={**_COUNT_ON, "pdt_last_slot_min_roi_pct": 0},
         roi_pct=0.6, has_broker_stop=True,
     )[0]

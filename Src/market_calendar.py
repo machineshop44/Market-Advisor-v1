@@ -257,6 +257,37 @@ def equity_session_info(now: datetime) -> dict:
     )
 
 
+# Named equity no-new-entry windows (Fed / CPI etc.). Inclusive start, exclusive end.
+# Add rows as the calendar is known; crypto filters stay elsewhere.
+_EQUITY_EVENT_BLOCKS: tuple[tuple[date, time, time, str], ...] = (
+    # FOMC decision Wed Dec 9, 2026 — skip new equities into the 14:00 ET window
+    (date(2026, 12, 9), time(13, 45), time(14, 45), "FOMC decision window"),
+    # CPI Thu Dec 10, 2026 — no new equities before 09:45 ET
+    (date(2026, 12, 10), time(0, 0), time(9, 45), "CPI morning block"),
+)
+
+
+def equity_event_entry_block(now: datetime | None = None) -> tuple[bool, str]:
+    """
+    True when NEW equity entries should wait for a named macro window.
+    Does not block crypto, hard stops, or TTP exits.
+    """
+    if now is None:
+        try:
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("America/New_York"))
+        except Exception:
+            return False, ""
+    d = now.date()
+    t = time(now.hour, now.minute, now.second)
+    for day, start, end, label in _EQUITY_EVENT_BLOCKS:
+        if d != day:
+            continue
+        if start <= t < end:
+            return True, f"{label} — no new equity entries until {end.strftime('%H:%M')} ET"
+    return False, ""
+
+
 def equity_boundary_window(now: datetime) -> str | None:
     """
     Session-boundary name if ``now`` falls in a one-shot wake window.

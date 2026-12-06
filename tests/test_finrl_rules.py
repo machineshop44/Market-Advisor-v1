@@ -24,7 +24,7 @@ class TestNetOfCostHelpers(unittest.TestCase):
         need = scoring.min_entry_edge_pct("COINBASE", "ETH", "cryptocurrency")
         rt = scoring.estimate_round_trip_fee_pct("COINBASE", "ETH", "cryptocurrency")
         self.assertAlmostEqual(need, rt + scoring.MIN_ENTRY_EDGE_OVER_FEES_PCT)
-        self.assertGreaterEqual(need, 0.034)  # CB ~2.4% RT + 1%
+        self.assertAlmostEqual(need, 0.018 + scoring.MIN_ENTRY_EDGE_OVER_FEES_PCT, places=4)
 
 
 class TestCryptoTurbulenceAndRegime(unittest.TestCase):

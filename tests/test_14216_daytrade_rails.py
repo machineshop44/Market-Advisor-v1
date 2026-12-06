@@ -30,23 +30,25 @@ class TestPdtGuard(unittest.TestCase):
     def test_blocks_fourth_day_trade_under_25k(self):
         pdt = self.pdt
         settings = {"pdt_guard_enabled": True, "pdt_max_day_trades": 3, "pdt_equity_threshold": 25000}
-        # Stamp the round trips at now so they stay inside the rolling 5-business-day window.
-        ts = datetime.now(ZoneInfo("America/New_York")).timestamp()
+        # Stamp on a weekday trade date (Sunday calendar keys are not business days).
+        ts = datetime(2026, 12, 4, 11, 0, tzinfo=ZoneInfo("America/New_York")).timestamp()
         for i in range(3):
             t = f"T{i}"
             pdt.record_buy("E*TRADE", t, qty=1, ts=ts)
             self.assertTrue(pdt.record_sell("E*TRADE", t, qty=1, ts=ts))
-        self.assertEqual(pdt.count_day_trades("E*TRADE"), 3)
-        pdt.record_buy("E*TRADE", "NEW", qty=1)
-        ok, why = pdt.may_complete_day_trade(
-            "E*TRADE", "NEW", equity=500.0, settings=settings, urgent=False,
-        )
-        self.assertFalse(ok)
-        self.assertIn("PDT", why)
-        ok_u, _ = pdt.may_complete_day_trade(
-            "E*TRADE", "NEW", equity=500.0, settings=settings, urgent=True,
-        )
-        self.assertTrue(ok_u)
+        with patch.object(pdt, "_day_key", return_value="2026-12-04"):
+            self.assertEqual(pdt.count_day_trades("E*TRADE"), 3)
+        pdt.record_buy("E*TRADE", "NEW", qty=1, ts=ts)
+        with patch.object(pdt, "_day_key", return_value="2026-12-04"):
+            ok, why = pdt.may_complete_day_trade(
+                "E*TRADE", "NEW", equity=500.0, settings=settings, urgent=False,
+            )
+            self.assertFalse(ok)
+            self.assertIn("PDT", why)
+            ok_u, _ = pdt.may_complete_day_trade(
+                "E*TRADE", "NEW", equity=500.0, settings=settings, urgent=True,
+            )
+            self.assertTrue(ok_u)
 
     def test_crypto_ignored(self):
         pdt = self.pdt

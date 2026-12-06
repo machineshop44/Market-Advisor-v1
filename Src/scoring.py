@@ -79,9 +79,9 @@ FEE_PROFILES = {
         "stale_roi": -0.012,       # -1.2%
     },
     "COINBASE": {
-        # Intro 1: maker 0.60% / taker 1.20% — MA market exits use taker.
-        # Taker 1.2% one-way → 2.4% RT → floor = +3.4%.
-        # Higher tiers (Intro 2 / Advanced) can lower _FEE_ONE_WAY_PCT if volume rises.
+        # US Intro (Sep 16 2026): maker 0.50% / taker 0.90% — MA market exits use taker.
+        # Taker 0.9% one-way → 1.8% RT → floor = +2.8%. Do not gate on maker.
+        # Higher VIP / Advanced tiers can lower _FEE_ONE_WAY_PCT if volume rises.
         "ttp_arm": 0.040,          # +4.0% arms trail
         "ttp_trail": 0.012,        # -1.2% trail
         "hard_stop": -0.040,
@@ -1130,7 +1130,9 @@ def realized_crypto_edge_mult(broker_id, settings=None, *, rows=None, now=None) 
             tick = str(r.get("ticker", "")).upper().replace("-USD", "")
             if "crypto" not in at and tick not in CRYPTO_TICKERS:
                 continue
-            if r.get("roi_net") is None or r.get("paper"):
+            if r.get("roi_net") is None or r.get("paper") or r.get("edge_exclude"):
+                continue
+            if str(r.get("status") or "").lower() == "external":
                 continue
             nets.append(float(r["roi_net"]))
         except (TypeError, ValueError):
@@ -4094,12 +4096,12 @@ def opportunity_swap_enabled(posture=None):
 #   MM routing (default / API v1): RH rebate ~$0.95/$100 embedded in spread ≈ 0.95% one-way.
 #   Smart exchange routing (in-app opt-in): Andrew's tiers show <$50K = 0.95% one-way.
 #   Prefer not underestimating small books → Est. 0.95% one-way either path.
-# Coinbase Intro 1: maker 0.60% / taker 1.20% — MA uses market/taker → 1.2% one-way.
-# Intro 2 (0.40%/0.80% @ $10K) / Advanced 1 (0.25%/0.50% @ $25K) — lower later if volume rises.
+# Coinbase US Intro (Sep 16 2026): maker 0.50% / taker 0.90% — MA uses market/taker.
+# Advanced 1 (@ $10K) and VIP tiers — lower later if volume rises. Never gate on maker.
 _FEE_ONE_WAY_PCT = {
     "ROBINHOOD_STOCK": 0.0010,   # listed $0 commission; 10 bps SEC/spread est.
     "ROBINHOOD_CRYPTO": 0.0095,  # Est. ~0.95% smart-exchange / MM rebate tier
-    "COINBASE": 0.0120,          # Intro 1 taker (not maker 0.60%)
+    "COINBASE": 0.0090,          # US Intro taker (not maker 0.50%)
     "ETRADE_STOCK": 0.0010,      # listed $0 stocks/ETFs; 10 bps friction est.
 }
 
@@ -4661,6 +4663,34 @@ def last_rotation_reject_reason():
 # PRIMARY EVALUATION ENGINES
 # =========================================================================
 
+def equity_stale_open_block(*, is_crypto: bool = False, now=None, window_min: float = 30.0) -> bool:
+    """
+    True when a discretionary stale equity exit should wait (first N min of RTH).
+    Hard stop / TTP unchanged. Crypto is never blocked here.
+    """
+    if is_crypto:
+        return False
+    try:
+        window = float(window_min or 0.0)
+    except (TypeError, ValueError):
+        window = 30.0
+    if window <= 0:
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+        from market_calendar import is_equity_session_day
+        d = now or datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
+        return False
+    try:
+        if not is_equity_session_day(d.date()):
+            return False
+    except Exception:
+        return False
+    mins = (d.hour * 60 + d.minute + d.second / 60.0) - (9 * 60 + 30)
+    return 0 <= mins < window
+
+
 def equity_session_minutes_between(t0, t1) -> float:
     """Minutes of NYSE regular session (09:30–close ET, session days) between two epochs."""
     try:
@@ -4788,7 +4818,11 @@ def evaluate_holding(ticker, avg_cost, broker_id="ROBINHOOD", asset_type="", liv
     if unknown_basis:
         # Stale red management only — no TTP / time-green without a real basis
         stale_min = float(fees.get("stale_minutes", 120) or 120)
-        if held_time_minutes >= stale_min and roi < fees["stale_roi"]:
+        if (
+            held_time_minutes >= stale_min
+            and roi < fees["stale_roi"]
+            and not equity_stale_open_block(is_crypto=False)
+        ):
             save_state(force=True)
             hrs = stale_min / 60.0
             hrs_lbl = f"{hrs:.0f}h" if abs(hrs - round(hrs)) < 1e-9 else f"{hrs:.1f}h"
@@ -4834,7 +4868,11 @@ def evaluate_holding(ticker, avg_cost, broker_id="ROBINHOOD", asset_type="", liv
             return f"SELL (Time-Green > {green_min:.0f}m, +{roi*100:.2f}%)"
 
     stale_min = float(fees.get("stale_minutes", 120) or 120)
-    if held_time_minutes >= stale_min and roi < fees["stale_roi"]:
+    if (
+        held_time_minutes >= stale_min
+        and roi < fees["stale_roi"]
+        and not equity_stale_open_block(is_crypto=is_crypto_hold)
+    ):
         save_state(force=True)
         hrs = stale_min / 60.0
         hrs_lbl = f"{hrs:.0f}h" if abs(hrs - round(hrs)) < 1e-9 else f"{hrs:.1f}h"

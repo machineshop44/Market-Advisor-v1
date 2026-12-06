@@ -218,6 +218,28 @@ def export_fills_csv(path, days=7, limit=8000):
 
 
 DECISION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decision_journal.jsonl")
+DECISION_ROTATE_BYTES = 40 * 1024 * 1024  # ~40 MB — rotate before the 97 MB stall
+
+
+def maybe_rotate_decision_journal(*, max_bytes: int = DECISION_ROTATE_BYTES) -> str | None:
+    """
+    Rename a huge decision_journal.jsonl to decision_journal.YYYYMMDD-HHMMSS.jsonl.
+    Returns the archive path when rotated, else None. Safe no-op if missing/small.
+    """
+    path = DECISION_FILE
+    try:
+        if not os.path.isfile(path):
+            return None
+        size = os.path.getsize(path)
+        if size < int(max_bytes or DECISION_ROTATE_BYTES):
+            return None
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest = os.path.join(os.path.dirname(path), f"decision_journal.{stamp}.jsonl")
+        os.replace(path, dest)
+        return dest
+    except Exception as e:
+        print(f"Decision journal rotate error: {e}")
+        return None
 
 
 def log_decision(entry):
@@ -226,6 +248,7 @@ def log_decision(entry):
     Keys: timestamp, broker, ticker, action (BUY/SKIP/ROTATE_SKIP/SCALE_IN_SKIP/…), score,
     reason, regime_ok, posture, engine (optional).
     """
+    maybe_rotate_decision_journal()
     row = dict(entry)
     row.setdefault("timestamp", datetime.now().isoformat(timespec="seconds"))
     row.setdefault("kind", "decision")

@@ -1276,6 +1276,10 @@ def buy_status_should_backoff(status: str) -> bool:
         "only purchase",
         "can only purchase",
         "24 hour market",
+        # E*TRADE invalid symbol — treat like missing-price cool-down
+        "[2009]",
+        "symbol invalid",
+        "invalid symbol",
     )
     return any(n in low for n in needles)
 
@@ -1987,6 +1991,41 @@ def equity_opening_range_block(now_et=None, settings=None) -> tuple[bool, str]:
             f"({int(window - mins)}m left)"
         )
     return False, ""
+
+
+def equity_event_entry_block(now_et=None, settings=None) -> tuple[bool, str]:
+    """Named Fed/CPI (etc.) no-new-equity windows from market_calendar."""
+    s = settings or {}
+    if not bool(s.get("equity_event_entry_block", True)):
+        return False, ""
+    try:
+        from market_calendar import equity_event_entry_block as _cal_block
+        return _cal_block(now_et)
+    except Exception:
+        return False, ""
+
+
+def equity_premarket_quote_ok(ticker, *, session_label: str = "", settings=None) -> tuple[bool, str]:
+    """
+    Extended / overnight equity entries need a real print (volume > 0 on the last 5m bar).
+    Regular session keeps the existing opening-range + liquidity gates.
+    """
+    s = settings or {}
+    if not bool(s.get("equity_premarket_volume_check", True)):
+        return True, ""
+    label = str(session_label or "").upper()
+    if label not in ("EXTENDED", "OVERNIGHT"):
+        return True, ""
+    try:
+        from scoring import _get_trend_data
+        _bull, _up, _rsi, has_volume = _get_trend_data(
+            ticker, interval="5m", period="1d",
+        )
+        if has_volume:
+            return True, ""
+        return False, "premarket quote — no volume on last print"
+    except Exception:
+        return True, ""
 
 
 def et_eod_overnight_decision(
