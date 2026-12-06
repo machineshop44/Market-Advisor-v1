@@ -1,0 +1,19 @@
+{
+  "equity_entry_blocks": [
+    {
+      "date": "2026-12-09",
+      "start": "13:45",
+      "end": "14:45",
+      "label": "FOMC policy statement",
+      "kind": "fomc_statement"
+    },
+    {
+      "date": "2026-12-10",
+      "start": "00:00",
+      "end": "09:45",
+      "label": "CPI morning block",
+      "kind": "cpi"
+    }
+  ],
+  "notes": "Gate only 2pm ET FOMC *policy statement* meetings (not minutes/speeches). CPI from BLS release schedule."
+}

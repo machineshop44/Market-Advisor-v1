@@ -101,9 +101,10 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName("machineshop44")
-    # Helps Windows / Qt surface "Market Advisor" in switcher / some task views
+    # Empty display name — Windows title bar appends ApplicationDisplayName to
+    # setWindowTitle(), which already starts with APP_NAME (was "… - Market Advisor").
     if hasattr(app, "setApplicationDisplayName"):
-        app.setApplicationDisplayName(APP_NAME)
+        app.setApplicationDisplayName("")
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
 

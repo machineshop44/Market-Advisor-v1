@@ -1216,18 +1216,33 @@ class RobinhoodAdapter(BaseBroker):
         sym = str(ticker).upper()
         if sym in self._rh_24h_blocked():
             return "skip", f"Skipped: {sym} is not on the Robinhood 24 Hour Market list"
-        res = r.order(
-            symbol=sym,
-            quantity=int(qty),
-            side=side,
-            limitPrice=limit_price,
-            stopPrice=None,
-            account_number=None,
-            timeInForce="gfd",
-            extendedHours=True,
-            jsonify=True,
-            market_hours="all_day_hours",
-        )
+        try:
+            # Guard: robin_stocks round_price(None) / bad limit → TypeError
+            if limit_price is None or float(limit_price) <= 0:
+                return "skip", f"Skipped: invalid overnight limit for {sym}"
+        except (TypeError, ValueError) as e:
+            return "skip", f"Skipped: invalid overnight limit for {sym} ({e})"
+        try:
+            res = r.order(
+                symbol=sym,
+                quantity=int(qty),
+                side=side,
+                limitPrice=limit_price,
+                stopPrice=None,
+                account_number=None,
+                timeInForce="gfd",
+                extendedHours=True,
+                jsonify=True,
+                market_hours="all_day_hours",
+            )
+        except TypeError as e:
+            err = str(e) if str(e).strip() else repr(e)
+            if "NoneType" in err or "float" in err or "unsupported" in err.lower():
+                return "skip", f"Skipped: RH 24h order price unavailable for {sym} ({err})"
+            return "skip", f"Skipped: RH 24h order TypeError for {sym} ({err})"
+        except Exception as e:
+            err = str(e) if str(e).strip() else repr(e)
+            return "skip", f"Skipped: RH 24h order failed for {sym} ({err})"
         if self._rh_remember_24h_reject(sym, res):
             return "skip", f"Skipped: {sym} is not on the Robinhood 24 Hour Market list"
         if isinstance(res, dict) and res.get("id"):
@@ -2345,6 +2360,13 @@ class CoinbaseAdapter(BaseBroker):
             return assets
         # Match CB app hide-dust behavior (~$1) and our sell dust gate
         min_display_notional = 1.0
+        _com = False
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+            _com = True
+        except Exception:
+            pass
         try:
             accounts = self._fetch_all_accounts()
             avg_by_asset = {}
@@ -2398,8 +2420,16 @@ class CoinbaseAdapter(BaseBroker):
                         row["mark"] = mark
                     assets.append(row)
         except Exception as e:
-            print(f"Coinbase get_current_holdings error: {e}")
-            pass
+            msg = str(e)
+            if "0x8001010d" not in msg and "RPC_E_WRONG_THREAD" not in msg:
+                print(f"Coinbase get_current_holdings error: {e}")
+        finally:
+            if _com:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
         return assets
 
     def get_live_price(self, ticker, allow_yahoo_fallback=True, *, is_crypto=False):

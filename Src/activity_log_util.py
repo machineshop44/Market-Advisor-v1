@@ -465,7 +465,12 @@ def buy_fail_should_skip(store, broker, ticker, *, now=None, ttl_sec=900):
     return True
 
 
-def missing_price_session_key(broker, ticker, *, session_day: str = "") -> tuple:
+def missing_price_session_key(
+    broker, ticker, *, session_day: str = "", is_crypto: bool = False,
+) -> tuple:
+    # Crypto: time-bucket key (30m). Equity: trade-date session key.
+    if is_crypto:
+        return (str(broker), str(ticker).upper(), "crypto")
     return (str(broker), str(ticker).upper(), str(session_day or ""))
 
 
@@ -477,30 +482,64 @@ def note_missing_price_miss(
     session_day: str = "",
     miss_limit: int = 3,
     now=None,
+    is_crypto: bool = False,
+    crypto_ttl_sec: float = 1800.0,
 ) -> tuple[bool, int]:
     """
-    Count missing/stale live-price misses. After miss_limit, cool for the session.
+    Count missing/stale live-price misses. After miss_limit, cool the name.
+    Equities: cool for the equity trade date. Crypto: cool for crypto_ttl_sec (default 30m).
     Returns (cooled, miss_count).
     """
     import time
     if not isinstance(store, dict):
         raise TypeError("store must be a dict")
-    key = missing_price_session_key(broker, ticker, session_day=session_day)
+    key = missing_price_session_key(
+        broker, ticker, session_day=session_day, is_crypto=is_crypto,
+    )
     ts_now = float(now if now is not None else time.time())
     entry = store.get(key) or {}
     if entry.get("cooled"):
-        return True, int(entry.get("misses") or miss_limit)
+        if is_crypto:
+            age = ts_now - float(entry.get("cooled_at") or entry.get("ts") or 0)
+            if age >= float(crypto_ttl_sec or 1800.0):
+                store.pop(key, None)
+                entry = {}
+            else:
+                return True, int(entry.get("misses") or miss_limit)
+        else:
+            return True, int(entry.get("misses") or miss_limit)
     misses = int(entry.get("misses") or 0) + 1
     cooled = misses >= max(1, int(miss_limit or 3))
-    store[key] = {"misses": misses, "cooled": cooled, "ts": ts_now}
+    store[key] = {
+        "misses": misses,
+        "cooled": cooled,
+        "ts": ts_now,
+        "cooled_at": ts_now if cooled else entry.get("cooled_at"),
+        "is_crypto": bool(is_crypto),
+    }
     return cooled, misses
 
 
-def missing_price_cooled(store, broker, ticker, *, session_day: str = "") -> bool:
+def missing_price_cooled(
+    store, broker, ticker, *, session_day: str = "", is_crypto: bool = False,
+    now=None, crypto_ttl_sec: float = 1800.0,
+) -> bool:
     if not isinstance(store, dict):
         return False
-    entry = store.get(missing_price_session_key(broker, ticker, session_day=session_day)) or {}
-    return bool(entry.get("cooled"))
+    import time
+    key = missing_price_session_key(
+        broker, ticker, session_day=session_day, is_crypto=is_crypto,
+    )
+    entry = store.get(key) or {}
+    if not entry.get("cooled"):
+        return False
+    if is_crypto:
+        ts_now = float(now if now is not None else time.time())
+        age = ts_now - float(entry.get("cooled_at") or entry.get("ts") or 0)
+        if age >= float(crypto_ttl_sec or 1800.0):
+            store.pop(key, None)
+            return False
+    return True
 
 
 def record_buy_fail_backoff(store, broker, ticker, status, *, now=None, ttl_sec=900):

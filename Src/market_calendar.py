@@ -170,13 +170,17 @@ def equity_session_info(now: datetime) -> dict:
     if wd == 5 or (wd == 6 and t < 20.0) or (wd == 4 and t >= 20.0):
         return closed
     if is_nyse_holiday(now.date()):
-        return _session(
-            "HOLIDAY",
-            market_hours="regular_hours",
-            use_ext=False,
-            fractional_ok=False,
-            equity_tradeable=False,
-        )
+        # Holiday daytime stays closed. From 20:00 ET, if the *next* day is a
+        # session day, RH overnight ATS opens (same as a normal weekday evening).
+        if not (t >= 20.0 and is_equity_session_day(now.date() + timedelta(days=1))):
+            return _session(
+                "HOLIDAY",
+                market_hours="regular_hours",
+                use_ext=False,
+                fractional_ok=False,
+                equity_tradeable=False,
+            )
+        # else: fall through to OVERNIGHT below
     if t >= 20.0 and is_nyse_holiday(now.date() + timedelta(days=1)):
         return _session(
             "HOLIDAY",
@@ -257,14 +261,74 @@ def equity_session_info(now: datetime) -> dict:
     )
 
 
-# Named equity no-new-entry windows (Fed / CPI etc.). Inclusive start, exclusive end.
-# Add rows as the calendar is known; crypto filters stay elsewhere.
-_EQUITY_EVENT_BLOCKS: tuple[tuple[date, time, time, str], ...] = (
-    # FOMC decision Wed Dec 9, 2026 — skip new equities into the 14:00 ET window
-    (date(2026, 12, 9), time(13, 45), time(14, 45), "FOMC decision window"),
-    # CPI Thu Dec 10, 2026 — no new equities before 09:45 ET
+# Fallback when event_calendar.json is missing. Prefer the JSON file.
+# Gate only FOMC *policy statement* 14:00 ET windows + BLS CPI mornings.
+_EQUITY_EVENT_BLOCKS_FALLBACK: tuple[tuple[date, time, time, str], ...] = (
+    (date(2026, 12, 9), time(13, 45), time(14, 45), "FOMC policy statement"),
     (date(2026, 12, 10), time(0, 0), time(9, 45), "CPI morning block"),
 )
+_EVENT_BLOCKS_CACHE: tuple[tuple[date, time, time, str], ...] | None = None
+
+
+def _parse_hhmm(s: str) -> time:
+    parts = str(s or "0:0").strip().split(":")
+    h = int(parts[0] or 0)
+    m = int(parts[1] or 0) if len(parts) > 1 else 0
+    sec = int(parts[2] or 0) if len(parts) > 2 else 0
+    return time(h, m, sec)
+
+
+def load_equity_event_blocks(*, force_reload: bool = False) -> tuple[tuple[date, time, time, str], ...]:
+    """Load named equity no-new-entry windows from Src/event_calendar.json."""
+    global _EVENT_BLOCKS_CACHE
+    if _EVENT_BLOCKS_CACHE is not None and not force_reload:
+        return _EVENT_BLOCKS_CACHE
+    import json
+    import os
+
+    import sys
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "event_calendar.json"),
+        os.path.join(os.getcwd(), "event_calendar.json"),
+    ]
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "") or ""
+        if meipass:
+            candidates.insert(0, os.path.join(meipass, "event_calendar.json"))
+        candidates.append(
+            os.path.join(os.path.dirname(sys.executable), "Src", "event_calendar.json")
+        )
+    rows: list[tuple[date, time, time, str]] = []
+    raw = None
+    for path in candidates:
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                break
+        except Exception:
+            raw = None
+    try:
+        for item in ((raw or {}).get("equity_entry_blocks") or []):
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "").lower()
+            # Only policy-statement FOMC + CPI (ignore minutes/speeches if added later)
+            if kind and kind not in ("fomc_statement", "cpi", "fomc"):
+                continue
+            if kind == "fomc" and "statement" not in str(item.get("label") or "").lower():
+                continue
+            d = date.fromisoformat(str(item.get("date") or ""))
+            start = _parse_hhmm(item.get("start") or "00:00")
+            end = _parse_hhmm(item.get("end") or "00:00")
+            label = str(item.get("label") or kind or "macro event").strip()
+            rows.append((d, start, end, label))
+    except Exception:
+        rows = []
+    _EVENT_BLOCKS_CACHE = tuple(rows) if rows else _EQUITY_EVENT_BLOCKS_FALLBACK
+    return _EVENT_BLOCKS_CACHE
 
 
 def equity_event_entry_block(now: datetime | None = None) -> tuple[bool, str]:
@@ -280,7 +344,7 @@ def equity_event_entry_block(now: datetime | None = None) -> tuple[bool, str]:
             return False, ""
     d = now.date()
     t = time(now.hour, now.minute, now.second)
-    for day, start, end, label in _EQUITY_EVENT_BLOCKS:
+    for day, start, end, label in load_equity_event_blocks():
         if d != day:
             continue
         if start <= t < end:

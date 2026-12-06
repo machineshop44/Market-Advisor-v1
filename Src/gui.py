@@ -1510,16 +1510,46 @@ class BackgroundTask(QThread):
         self.kwargs = kwargs
 
     def run(self):
+        # Windows COM apartment: Coinbase/HTTP stacks can trip RPC_E_WRONG_THREAD
+        # (0x8001010d) on QThread workers at boot. Init COM here; ignore if unavailable.
+        _com = False
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+            _com = True
+        except Exception:
+            try:
+                import ctypes
+                ctypes.windll.ole32.CoInitialize(None)
+                _com = True
+            except Exception:
+                _com = False
         try:
             res = self.target_func(*self.args, **self.kwargs)
             self.result_ready.emit(res)
         except Exception as e:
+            # Swallow known COM apartment noise — app already survived; don't spam crash_log.
+            msg = str(e)
+            if "0x8001010d" in msg or "RPC_E_WRONG_THREAD" in msg:
+                self.error_occurred.emit(f"COM apartment (ignored): {msg}")
+                return
             try:
                 import traceback
                 detail = f"{e}\n{traceback.format_exc()}"
             except Exception:
                 detail = str(e)
             self.error_occurred.emit(detail)
+        finally:
+            if _com:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    try:
+                        import ctypes
+                        ctypes.windll.ole32.CoUninitialize()
+                    except Exception:
+                        pass
 
 
 class MarketAdvisorGUI(QMainWindow):
@@ -8018,6 +8048,15 @@ class MarketAdvisorGUI(QMainWindow):
         self._refresh_activity_log_view()
 
     def _clear_activity_log(self):
+        from PyQt5.QtWidgets import QInputDialog
+        text, ok = QInputDialog.getText(
+            self,
+            "Confirm Clear Log",
+            "Type CLEAR to wipe the active activity log (archives kept):",
+        )
+        if not ok or str(text or "").strip().upper() != "CLEAR":
+            self.log_event("Clear Log cancelled (typed confirm required).")
+            return
         self._full_log_lines = []
         self._recent_log_lines = []
         self._log_ui_append_count = 0
@@ -8132,10 +8171,13 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.paper_mode_btn.clicked.connect(self.toggle_paper_mode)
 
-        self.dark_mode_btn = QPushButton("Light" if self.dark_mode else "Dark")
+        # Label = action to take (not current mode): "Light" means click for light theme.
+        self.dark_mode_btn = QPushButton("Use Light" if self.dark_mode else "Use Dark")
         self.dark_mode_btn.setMinimumHeight(ui_px(34))
-        self.dark_mode_btn.setMinimumWidth(ui_px(60))
-        self.dark_mode_btn.setToolTip("Toggle light / dark theme")
+        self.dark_mode_btn.setMinimumWidth(ui_px(72))
+        self.dark_mode_btn.setToolTip(
+            f"Theme is {'dark' if self.dark_mode else 'light'} — click to switch"
+        )
         self.dark_mode_btn.clicked.connect(self.toggle_dark_mode)
 
         self.auto_trade_btn = QPushButton("Auto-Trader: OFF")
@@ -15882,15 +15924,24 @@ class MarketAdvisorGUI(QMainWindow):
             summary, ctx_map, focus_broker=focus, settings=self.settings,
             money_fmt=format_currency, engine_line=eng,
         )
+        sess_lbl = ""
+        try:
+            sess_lbl = str((self.get_equity_session_info() or {}).get("label") or "")
+        except Exception:
+            sess_lbl = ""
         grade = do.capital_efficiency_grade(
             ctx_map, focus_broker=focus, settings=self.settings,
         )
         if str(grade.get("grade") or "") != "single_stack":
-            cap_line = do.format_capital_efficiency_line(grade, money_fmt=format_currency)
+            cap_line = do.format_capital_efficiency_line(
+                grade, money_fmt=format_currency, equity_session_label=sess_lbl,
+            )
             if cap_line:
                 txt = f"{cap_line} · {txt}"
         self.home_profit_cmd_lbl.setText(txt)
-        playbook = do.format_consolidation_playbook(ctx_map, settings=self.settings)
+        playbook = do.format_consolidation_playbook(
+            ctx_map, settings=self.settings, equity_session_label=sess_lbl,
+        )
         self.home_profit_cmd_lbl.setToolTip(
             txt + "\n\n" + playbook + "\n\nTicket sizes still from live equity/BP autosizing."
         )
@@ -15925,11 +15976,20 @@ class MarketAdvisorGUI(QMainWindow):
             grade = do.capital_efficiency_grade(
                 ctx_map, focus_broker=focus, settings=self.settings,
             )
-            line = do.format_capital_efficiency_line(grade, money_fmt=format_currency)
+            sess_lbl = ""
+            try:
+                sess_lbl = str((self.get_equity_session_info() or {}).get("label") or "")
+            except Exception:
+                sess_lbl = ""
+            line = do.format_capital_efficiency_line(
+                grade, money_fmt=format_currency, equity_session_label=sess_lbl,
+            )
             preview = do.consolidated_deployable_preview(
                 ctx_map, focus_broker=focus, settings=self.settings,
             )
-            tip = do.format_single_stack_banner(preview, money_fmt=format_currency)
+            tip = do.format_single_stack_banner(
+                preview, money_fmt=format_currency, equity_session_label=sess_lbl,
+            )
             if tip and grade.get("grade") != "single_stack":
                 line = tip
             self.home_stack_lbl.setText(line or "")
@@ -20435,8 +20495,10 @@ class MarketAdvisorGUI(QMainWindow):
                 miss_store = self._missing_price_misses
             if missing_price_cooled and missing_price_cooled(
                 miss_store, broker_name, ticker, session_day=sess_day,
+                is_crypto=bool(is_crypto),
             ):
-                execute_skips.append(f"{ticker}: missing/stale live price (session cool-down)")
+                cool_lbl = "30m cool-down" if is_crypto else "session cool-down"
+                execute_skips.append(f"{ticker}: missing/stale live price ({cool_lbl})")
                 continue
             live = 0.0
             try:
@@ -20452,14 +20514,16 @@ class MarketAdvisorGUI(QMainWindow):
                         cooled, misses = note_missing_price_miss(
                             miss_store, broker_name, ticker,
                             session_day=sess_day, miss_limit=lim,
+                            is_crypto=bool(is_crypto),
                         )
                 except Exception:
                     cooled, misses = False, 0
                 if cooled:
+                    cool_lbl = "cooled 30m (crypto)" if is_crypto else "cooled for this session"
                     self._throttled_buy_skip_note(
                         notes, broker_name, f"misspx_{tu}",
                         f"[{broker_name}] {ticker}: missing/stale live price "
-                        f"{misses}× — cooled for this session",
+                        f"{misses}× — {cool_lbl}",
                         cooldown_sec=3600,
                     )
                 else:
@@ -21932,6 +21996,21 @@ class MarketAdvisorGUI(QMainWindow):
     def _on_opportunities_scored(self, table, results):
         for row, price, action, asset_type, err in results:
             if row >= table.rowCount(): continue
+            try:
+                px = float(price or 0.0)
+            except (TypeError, ValueError):
+                px = 0.0
+            act = str(action or "")
+            # Zero-price crypto/equity: never look executable
+            if px <= 0 or "Awaiting Price" in act:
+                table.setItem(row, 2, QTableWidgetItem("—"))
+                action_item = QTableWidgetItem("No quote (retry)")
+                self.apply_color_formatting(action_item, "DO NOT BUY")
+                table.setItem(row, 3, action_item)
+                t_item = table.item(row, 0)
+                if t_item is not None:
+                    t_item.setCheckState(Qt.Unchecked)
+                continue
             table.setItem(row, 2, QTableWidgetItem(format_currency(price)))
             action_item = QTableWidgetItem(action)
             self.apply_color_formatting(action_item, action)
@@ -22242,6 +22321,9 @@ class MarketAdvisorGUI(QMainWindow):
                 is_crypto = "crypto" in str(atype).lower() or ticker.upper() in KNOWN_CRYPTOS
                 tu = ticker.upper()
                 live_px = float(price or 0.0)
+                if live_px <= 0 or "Awaiting Price" in action_u:
+                    dropped.append(f"{ticker} (no live quote)")
+                    continue
                 try:
                     if tu in held:
                         meta = holdings_by_ticker.get(tu) or {}
@@ -23875,7 +23957,10 @@ class MarketAdvisorGUI(QMainWindow):
         self.dark_mode = not self.dark_mode
         self.settings["dark_mode"] = self.dark_mode
         save_settings(self.settings)
-        self.dark_mode_btn.setText("Light" if self.dark_mode else "Dark")
+        self.dark_mode_btn.setText("Use Light" if self.dark_mode else "Use Dark")
+        self.dark_mode_btn.setToolTip(
+            f"Theme is {'dark' if self.dark_mode else 'light'} — click to switch"
+        )
         self.apply_theme()
         self._style_home_cards()
         self._reset_autotrader_banner_style()

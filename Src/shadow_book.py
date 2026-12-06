@@ -199,9 +199,18 @@ def fill_due(*, now: Optional[float] = None, max_fill: int = 12) -> int:
         row["filled_at"] = ts
         done.append(row)
         filled += 1
-    data["pending"] = still[-_MAX_PENDING:]
-    data["done"] = done[-_MAX_DONE:]
-    _save(data)
+    new_pending = still[-_MAX_PENDING:]
+    new_done = done[-_MAX_DONE:]
+    dirty = (
+        filled > 0
+        or attempts > 0
+        or len(new_pending) != len(pending)
+        or len(new_done) != len(data.get("done") or [])
+    )
+    if dirty:
+        data["pending"] = new_pending
+        data["done"] = new_done
+        _save(data)
     return filled
 
 

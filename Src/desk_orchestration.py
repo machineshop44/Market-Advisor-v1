@@ -108,6 +108,7 @@ def format_capital_efficiency_line(
     grade_info: dict[str, Any],
     *,
     money_fmt=None,
+    equity_session_label: str = "",
 ) -> str:
     def _m(x):
         if callable(money_fmt):
@@ -116,12 +117,24 @@ def format_capital_efficiency_line(
 
     g = str(grade_info.get("grade") or "")
     focus = grade_info.get("focus") or "—"
+    label = str(equity_session_label or "").upper().strip()
+    equity_buys_gated = label in ("WEEKEND", "HOLIDAY", "CLOSED")
     if g == "single_stack":
         return f"Capital: single stack · {focus} {_m(grade_info.get('focus_deploy'))}"
     if g == "consolidating":
+        if equity_buys_gated:
+            return (
+                f"Capital: consolidating · ACH tip paused until Sun 20:00 ET / REGULAR "
+                f"({label}) · idle {_m(grade_info.get('extra'))}"
+            )
         return (
             f"Capital: consolidating · move {_m(grade_info.get('extra'))} → {focus} "
             f"for ~{_m(grade_info.get('combined'))}"
+        )
+    if equity_buys_gated:
+        return (
+            f"Capital: fragmented · primary {focus} {_m(grade_info.get('focus_deploy'))} "
+            f"(ACH tip paused — {label})"
         )
     return (
         f"Capital: fragmented · primary {focus} {_m(grade_info.get('focus_deploy'))} "
@@ -406,6 +419,7 @@ def format_consolidation_playbook(
     by_broker: dict[str, dict],
     *,
     settings: dict | None = None,
+    equity_session_label: str = "",
 ) -> str:
     """Human checklist when capital is fragmented across brokers."""
     preferred = str((settings or {}).get("desk_preferred_primary") or "E*TRADE").strip()
@@ -413,6 +427,8 @@ def format_consolidation_playbook(
     deployable = []
     stuck = []
     idle_cash = []
+    label = str(equity_session_label or "").upper().strip()
+    equity_buys_gated = label in ("WEEKEND", "HOLIDAY", "CLOSED")
     for name, ctx in (by_broker or {}).items():
         if not isinstance(ctx, dict):
             continue
@@ -441,13 +457,21 @@ def format_consolidation_playbook(
     if focus is None and deployable:
         focus = max(deployable, key=lambda x: x[1])[0]
 
-    if idle_cash and focus:
+    if idle_cash and focus and equity_buys_gated:
+        bits = ", ".join(f"{n} (~${d:.0f})" for n, d in idle_cash)
+        lines.append(
+            f"• Idle cash noted ({bits}) — equity ACH coaching paused until "
+            f"Sunday 20:00 ET / REGULAR ({label or 'WEEKEND'} gate)."
+        )
+    elif idle_cash and focus:
         bits = ", ".join(f"{n} (~${d:.0f})" for n, d in idle_cash)
         lines.append(
             f"• ACH idle cash {bits} → {focus} to lift capital grade "
             f"(one stack beats three micro tickets)."
         )
-    if len(deployable) == 1 and stuck:
+    if equity_buys_gated:
+        pass  # transfer coaching already paused above
+    elif len(deployable) == 1 and stuck:
         target, amt = deployable[0]
         lines.append(
             f"• Primary stack: {target} (~{amt:.0f} deployable). "
@@ -612,6 +636,7 @@ def format_single_stack_banner(
     *,
     money_fmt=None,
     min_extra: float = 8.0,
+    equity_session_label: str = "",
 ) -> str | None:
     """Home banner when consolidating would materially raise deployable stack."""
     focus = preview.get("focus")
@@ -634,6 +659,12 @@ def format_single_stack_banner(
             return money_fmt(x)
         return f"${float(x or 0):,.0f}"
 
+    label = str(equity_session_label or "").upper().strip()
+    if label in ("WEEKEND", "HOLIDAY", "CLOSED"):
+        return (
+            f"Single-stack tip paused until Sun 20:00 ET / REGULAR ({label}) — "
+            f"idle {_m(extra)} noted; sizing still follows live BP."
+        )
     parts = ", ".join(f"{n} {_m(d)}" for n, d in fragmented[:3])
     return (
         f"Single-stack tip: move {parts} → {focus} for ~{_m(combined)} deployable "

@@ -86,7 +86,18 @@ def write_crash(title: str, body: str = "", *, also_stderr: bool = True) -> None
             pass
 
 
+def _is_benign_com_apartment(exc_type, exc) -> bool:
+    """RPC_E_WRONG_THREAD (0x8001010d) — app usually continues; don't spam crash_log."""
+    try:
+        msg = f"{exc_type} {exc}"
+    except Exception:
+        msg = str(exc)
+    return "0x8001010d" in msg or "RPC_E_WRONG_THREAD" in msg or "-2147417843" in msg
+
+
 def record_exception(exc_type, exc, tb, *, where: str = "uncaught") -> None:
+    if _is_benign_com_apartment(exc_type, exc):
+        return
     parts = [f"where={where}", "".join(traceback.format_exception(exc_type, exc, tb))]
     write_crash(f"EXCEPTION ({where})", "\n".join(parts))
 

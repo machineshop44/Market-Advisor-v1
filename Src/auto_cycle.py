@@ -2108,9 +2108,10 @@ def equity_premarket_quote_ok(
                     meta,
                 )
             return True, "", meta
-        except Exception:
+        except Exception as e:
+            # RH EXTENDED/OVERNIGHT must fail closed — never treat a check error as OK.
             meta["reference"] = "bid/ask"
-            return True, "", meta
+            return False, f"quote check failed ({type(e).__name__})", meta
 
     last_ext = float(snap.get("last_extended_hours_trade_price") or 0)
     last = float(snap.get("last_trade_price") or 0)
