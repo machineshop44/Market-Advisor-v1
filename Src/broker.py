@@ -858,19 +858,56 @@ class RobinhoodAdapter(BaseBroker):
             pass
         return 0.0
 
-    def get_bid_ask(self, ticker, asset_type=""):
+    def get_equity_quote_snapshot(self, ticker, asset_type=""):
+        """
+        One Robinhood get_quotes / crypto quote read — bid/ask plus last-trade fields.
+        Used by EXTENDED/OVERNIGHT buy reference ladder (no extra API beyond get_bid_ask).
+        """
         clean = str(ticker).replace("-USD", "").upper()
         try:
             if "crypto" in str(asset_type).lower() or is_known_crypto(clean):
                 q = r.crypto.get_crypto_quote(clean)
-            else:
-                qs = r.stocks.get_quotes(clean) or []
-                q = qs[0] if qs else None
+                q = q if isinstance(q, dict) else {}
+                bid = float(q.get("bid_price") or q.get("bid") or 0)
+                ask = float(q.get("ask_price") or q.get("ask") or 0)
+                last = float(q.get("mark_price") or q.get("last_trade_price") or 0)
+                return {
+                    "bid": bid if bid > 0 else 0.0,
+                    "ask": ask if ask > 0 else 0.0,
+                    "last_trade_price": last if last > 0 else 0.0,
+                    "last_extended_hours_trade_price": 0.0,
+                    "last_trade_price_source": str(q.get("last_trade_price_source") or ""),
+                    "previous_close": 0.0,
+                    "updated_at": str(q.get("updated_at") or q.get("time") or ""),
+                    "raw": q,
+                }
+            qs = r.stocks.get_quotes(clean) or []
+            q = qs[0] if qs else None
             q = q if isinstance(q, dict) else {}
-            bid, ask = float(q.get("bid_price") or 0), float(q.get("ask_price") or 0)
-            return (bid, ask) if bid > 0 and ask > 0 else None
+            bid = float(q.get("bid_price") or 0)
+            ask = float(q.get("ask_price") or 0)
+            last = float(q.get("last_trade_price") or 0)
+            last_ext = float(q.get("last_extended_hours_trade_price") or 0)
+            prev = float(q.get("previous_close") or q.get("adjusted_previous_close") or 0)
+            return {
+                "bid": bid if bid > 0 else 0.0,
+                "ask": ask if ask > 0 else 0.0,
+                "last_trade_price": last if last > 0 else 0.0,
+                "last_extended_hours_trade_price": last_ext if last_ext > 0 else 0.0,
+                "last_trade_price_source": str(q.get("last_trade_price_source") or ""),
+                "previous_close": prev if prev > 0 else 0.0,
+                "updated_at": str(q.get("updated_at") or ""),
+                "raw": q,
+            }
         except Exception:
             return None
+
+    def get_bid_ask(self, ticker, asset_type=""):
+        snap = self.get_equity_quote_snapshot(ticker, asset_type)
+        if not isinstance(snap, dict):
+            return None
+        bid, ask = float(snap.get("bid") or 0), float(snap.get("ask") or 0)
+        return (bid, ask) if bid > 0 and ask > 0 else None
 
     def _get_crypto_order_limits(self, ticker):
         """Return (qty_increment, min_order_qty) for Robinhood crypto."""

@@ -3747,10 +3747,16 @@ class MarketAdvisorGUI(QMainWindow):
         # Don't journal session/eligibility skips — those are deferred and would spam Recent Trades
         st_l = st.lower()
         exit_failed = ("Fail" in st) or ("Skipped" in st)
-        if not filled and exit_failed:
+        working_sell_open = False
+        try:
+            import working_orders as _wo_chk
+            working_sell_open = bool(_wo_chk.has_open_sell(broker_name, ticker))
+        except Exception:
+            working_sell_open = "left working" in st_l or "pending fill" in st_l
+        if not filled and exit_failed and not working_sell_open:
             # Protective stop was cancelled pre-sell to free shares — put it back when
             # the exit did not complete (Fail / overnight skip / hours mismatch).
-            # A working "submitted pending" sell already owns the shares (AMC 10/2 ET 1514).
+            # Never re-attach while a working sell still holds the shares.
             try:
                 rem_q = float(shares_val or 0)
                 if rem_q > 1e-6 and price and float(price) > 0:
@@ -11991,7 +11997,9 @@ class MarketAdvisorGUI(QMainWindow):
         self.liquidity_chk.setToolTip(
             "At order time: skip stocks with spread > max_entry_spread_pct_stock (0.60%), "
             "under $1, or under min_entry_dollar_volume_stock ($5M/day avg); skip crypto with "
-            "spread > max_entry_spread_pct_crypto (1.00%). Missing quote data never blocks."
+            "spread > max_entry_spread_pct_crypto (1.00%). Missing quote data never blocks in "
+            "REGULAR. Robinhood EXTENDED/OVERNIGHT buys require a fresh broker reference "
+            "(bid/ask or extended last) — otherwise the buy is skipped."
         )
         form_layout.addWidget(self.liquidity_chk)
 
@@ -19422,7 +19430,7 @@ class MarketAdvisorGUI(QMainWindow):
                     row["news_catalyst"] = bool(tag)
             journal_mod.log_decision(row)
             # Shadow book: score→outcome study (no fee-bar change until edge shows).
-            # Only when caller already has a unit price — never re-quote on SKIP spam.
+            # Use explicit price= or the buy-loop's live quote (never a fresh API call).
             try:
                 act = str(row.get("action") or "").upper()
                 if act in ("BUY", "BUY_WORKING", "SKIP", "PROPOSE", "RANK"):
@@ -19430,6 +19438,11 @@ class MarketAdvisorGUI(QMainWindow):
                         px = float(row.get("price") or 0.0)
                     except (TypeError, ValueError):
                         px = 0.0
+                    if px <= 0:
+                        try:
+                            px = float(getattr(self, "_buy_decision_price", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            px = 0.0
                     if px > 0 and row.get("ticker"):
                         import shadow_book as _sb
                         _sb.record_decision(
@@ -20452,8 +20465,10 @@ class MarketAdvisorGUI(QMainWindow):
                 else:
                     notes.append(f"[{broker_name}] Skipped [{ticker}]: missing/stale live price")
                 execute_skips.append(f"{ticker}: missing/stale live price")
+                self._buy_decision_price = 0.0
                 continue
             price = live
+            self._buy_decision_price = float(price or 0.0)
 
             cand_score = float(c.get("score") or 0.0)
 
@@ -20686,23 +20701,66 @@ class MarketAdvisorGUI(QMainWindow):
                     sess_lbl = str(self.get_equity_session_info().get("label") or "")
                 except Exception:
                     sess_lbl = ""
-                q_ok, q_why = _auto_cycle.equity_premarket_quote_ok(
-                    ticker, session_label=sess_lbl, settings=self.settings,
-                )
-                if not q_ok:
-                    self._throttled_buy_skip_note(
-                        notes, broker_name, f"pmvol_{tu}",
-                        f"[{broker_name}] Skipped [{ticker}]: {q_why}",
-                        cooldown_sec=600,
+                if (
+                    broker_name == "Robinhood"
+                    and str(sess_lbl).upper() in ("EXTENDED", "OVERNIGHT")
+                ):
+                    snap = None
+                    try:
+                        if broker is not None and hasattr(broker, "get_equity_quote_snapshot"):
+                            snap = broker.get_equity_quote_snapshot(ticker, asset_type)
+                    except Exception:
+                        snap = None
+                    try:
+                        off = float(self.settings.get("limit_offset_pct", 0.1) or 0.1) / 100.0
+                    except (TypeError, ValueError):
+                        off = 0.001
+                    q_ok, q_why, q_meta = _auto_cycle.equity_premarket_quote_ok(
+                        ticker,
+                        session_label=sess_lbl,
+                        settings=self.settings,
+                        quote_snapshot=snap,
+                        offset_pct=off,
+                        broker_name=broker_name,
                     )
-                    execute_skips.append(f"{ticker}: premarket quote")
-                    self._log_decision(
-                        broker=broker_name, ticker=ticker, action="SKIP",
-                        score=cand_score, reason="premarket_quote",
-                        posture=posture, open_count=open_count, max_open=max_positions,
-                        is_crypto=False, regime_ok=True,
-                    )
-                    continue
+                    if not q_ok:
+                        self._throttled_buy_skip_note(
+                            notes, broker_name, f"pmref_{tu}",
+                            f"[{broker_name}] Skipped [{ticker}]: {q_why}",
+                            cooldown_sec=600,
+                        )
+                        execute_skips.append(f"{ticker}: {q_why}")
+                        try:
+                            self._record_buy_fail_backoff(
+                                broker_name, ticker,
+                                f"Skipped: {q_why}",
+                                notes,
+                            )
+                            # Force ~10m buy backoff for missing overnight reference.
+                            store = getattr(self, "_buy_fail_backoff", None) or {}
+                            key = (str(broker_name), str(ticker).upper())
+                            if key in store:
+                                store[key]["ttl_sec"] = 600
+                        except Exception:
+                            pass
+                        self._log_decision(
+                            broker=broker_name, ticker=ticker, action="SKIP",
+                            score=cand_score, reason=f"premarket_quote:{q_why}",
+                            posture=posture, open_count=open_count, max_open=max_positions,
+                            is_crypto=False, regime_ok=True, price=float(price or 0),
+                        )
+                        continue
+                    sug = (q_meta or {}).get("suggested_limit")
+                    ref_used = (q_meta or {}).get("reference") or ""
+                    if sug and float(sug) > 0:
+                        price = float(sug)
+                    if ref_used:
+                        self._throttled_log(
+                            f"{broker_name}:pmref:{tu}",
+                            f"[{broker_name}] Overnight buy ref [{ticker}]: {ref_used} "
+                            f"@ ${float(price):.4g} ({sess_lbl})",
+                            cooldown_sec=600,
+                        )
 
             if broker_name == "E*TRADE" and not is_crypto and tu not in held:
                 eod_blk, eod_why = _auto_cycle.etrade_entry_near_flatten_block(
@@ -21710,6 +21768,18 @@ class MarketAdvisorGUI(QMainWindow):
                     deferred.append(str(ticker).upper())
                     continue
 
+                # Working sell already owns the shares — do not place another (RKT overnight).
+                try:
+                    import working_orders as _wo_sell
+                    if _wo_sell.has_open_sell(row_broker, ticker):
+                        notes.append(
+                            f"[{row_broker}] Skip sell [{ticker}]: working sell already open"
+                        )
+                        deferred.append(str(ticker).upper())
+                        continue
+                except Exception:
+                    pass
+
                 status = self.execute_sell_order(
                     ticker, asset_type, price, shares,
                     offset, use_ext,
@@ -22271,6 +22341,13 @@ class MarketAdvisorGUI(QMainWindow):
 
     def _bg_portfolio_load_and_score(self, broker_name):
         """Load one broker's holdings and score them in one job. Returns (assets, results)."""
+        shadow_filled = 0
+        try:
+            import shadow_book as _sb
+            # Worker thread — never block the Qt director with Yahoo fills.
+            shadow_filled = int(_sb.fill_due(max_fill=8) or 0)
+        except Exception:
+            shadow_filled = 0
         assets = []
         for a in self.get_broker_holdings(broker_name) or []:
             if not isinstance(a, dict) or not a.get("ticker"):
@@ -22280,7 +22357,10 @@ class MarketAdvisorGUI(QMainWindow):
             assets.append(row)
         self._holdings_count_cache[broker_name] = len(assets)
         if not assets:
-            return {"broker": broker_name, "assets": [], "results": []}
+            return {
+                "broker": broker_name, "assets": [], "results": [],
+                "shadow_filled": shadow_filled,
+            }
         if bool(self.settings.get("otc_skip_portfolio_scoring", True)):
             kept = []
             otc_skipped = []
@@ -22303,7 +22383,10 @@ class MarketAdvisorGUI(QMainWindow):
                 )
             assets = kept
         if not assets:
-            return {"broker": broker_name, "assets": [], "results": []}
+            return {
+                "broker": broker_name, "assets": [], "results": [],
+                "shadow_filled": shadow_filled,
+            }
         items = [
             (i, a.get('ticker'), a.get('shares', 0.0), a.get('cost', 0.0), a.get('type', ''), broker_name)
             for i, a in enumerate(assets)
@@ -22315,7 +22398,10 @@ class MarketAdvisorGUI(QMainWindow):
                 assets[row]["live_price"] = float(price or 0.0)
         # Broker must travel with the payload — Advisor apply can stomp _cycle_broker
         # while this job is in flight (run_thread, not the auto queue).
-        return {"broker": broker_name, "assets": assets, "results": results}
+        return {
+            "broker": broker_name, "assets": assets, "results": results,
+            "shadow_filled": shadow_filled,
+        }
 
     def _apply_scored_opportunities(self, table, opps, results):
         self._populate_opp_table(table, opps)
@@ -22340,17 +22426,6 @@ class MarketAdvisorGUI(QMainWindow):
 
     def run_portfolio_cycle(self):
         """Load+score one broker's holdings in one job; execute sells separately."""
-        try:
-            import shadow_book as _sb
-            n = _sb.fill_due(max_fill=8)
-            if n:
-                self._throttled_log(
-                    "shadow_book_fill",
-                    f"[SHADOW] Filled {n} decision outcome(s) (1h/4h forward)",
-                    cooldown_sec=1800,
-                )
-        except Exception:
-            pass
         broker = self.cycle_broker_name
         if self._is_broker_auto_trading(broker):
             self._set_engine_banner(f"🤖 📊 [{broker}] PORTFOLIO — load + score...", "#00897B")
@@ -22369,6 +22444,16 @@ class MarketAdvisorGUI(QMainWindow):
             broker = str(payload.get("broker") or self.cycle_broker_name or "")
             assets = payload.get("assets") or []
             results = payload.get("results") or []
+            try:
+                n = int(payload.get("shadow_filled") or 0)
+                if n > 0:
+                    self._throttled_log(
+                        "shadow_book_fill",
+                        f"[SHADOW] Filled {n} decision outcome(s) (1h/4h forward)",
+                        cooldown_sec=1800,
+                    )
+            except Exception:
+                pass
         else:
             broker = self.cycle_broker_name
             assets, results = payload if payload else ([], [])

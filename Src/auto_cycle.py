@@ -2005,27 +2005,139 @@ def equity_event_entry_block(now_et=None, settings=None) -> tuple[bool, str]:
         return False, ""
 
 
-def equity_premarket_quote_ok(ticker, *, session_label: str = "", settings=None) -> tuple[bool, str]:
+def _quote_updated_within(updated_at, *, max_age_sec: float = 300.0, now=None) -> bool:
+    """True when RH quote updated_at is within max_age_sec (default 5 min)."""
+    raw = str(updated_at or "").strip()
+    if not raw:
+        return False
+    try:
+        from datetime import datetime, timezone
+        ts = raw.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now_dt = now
+        if now_dt is None:
+            now_dt = datetime.now(timezone.utc)
+        elif getattr(now_dt, "tzinfo", None) is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        age = (now_dt - dt.astimezone(now_dt.tzinfo)).total_seconds()
+        return 0 <= age <= float(max_age_sec)
+    except Exception:
+        return False
+
+
+def _source_is_extended(source: str) -> bool:
+    low = str(source or "").lower()
+    return any(
+        k in low
+        for k in (
+            "extended",
+            "overnight",
+            "all_day",
+            "24h",
+            "24_hour",
+        )
+    )
+
+
+def equity_premarket_quote_ok(
+    ticker,
+    *,
+    session_label: str = "",
+    settings=None,
+    quote_snapshot=None,
+    offset_pct: float = 0.001,
+    broker_name: str = "",
+) -> tuple[bool, str, dict]:
     """
-    Extended / overnight equity entries need a real print (volume > 0 on the last 5m bar).
-    Regular session keeps the existing opening-range + liquidity gates.
+    Robinhood EXTENDED/OVERNIGHT buy reference ladder (1.44.1 consensus).
+
+    Returns (ok, why, meta). meta may include reference, suggested_limit, session.
+    REGULAR / non-RH / sells: caller should not invoke; this returns ok when not applicable.
+    No Yahoo volume check.
     """
     s = settings or {}
+    meta: dict = {"session": str(session_label or ""), "reference": "", "suggested_limit": None}
     if not bool(s.get("equity_premarket_volume_check", True)):
-        return True, ""
+        return True, "", meta
     label = str(session_label or "").upper()
     if label not in ("EXTENDED", "OVERNIGHT"):
-        return True, ""
-    try:
-        from scoring import _get_trend_data
-        _bull, _up, _rsi, has_volume = _get_trend_data(
-            ticker, interval="5m", period="1d",
+        return True, "", meta
+    bn = str(broker_name or "")
+    if bn and bn != "Robinhood":
+        return True, "", meta
+
+    snap = quote_snapshot if isinstance(quote_snapshot, dict) else None
+    if snap is None:
+        return (
+            False,
+            f"no broker reference price in {label}",
+            meta,
         )
-        if has_volume:
-            return True, ""
-        return False, "premarket quote — no volume on last print"
-    except Exception:
-        return True, ""
+
+    bid = float(snap.get("bid") or 0)
+    ask = float(snap.get("ask") or 0)
+    updated = snap.get("updated_at") or ""
+    fresh = _quote_updated_within(updated, max_age_sec=300.0)
+    prev = float(snap.get("previous_close") or 0)
+
+    try:
+        off = abs(float(offset_pct or 0.0))
+    except (TypeError, ValueError):
+        off = 0.001
+    cap = min(off, 0.005)
+
+    if bid > 0 and ask > 0 and fresh:
+        try:
+            from scoring import entry_liquidity_block, spread_pct
+            sp = spread_pct(bid, ask)
+            why = entry_liquidity_block(
+                ticker, is_crypto=False, bid_ask=(bid, ask), price=ask,
+                broker_id="ROBINHOOD",
+            )
+            if why:
+                meta["reference"] = "bid/ask"
+                return False, why.replace("DO NOT BUY (", "").rstrip(")"), meta
+            meta["reference"] = "bid/ask"
+            meta["suggested_limit"] = float(ask)
+            if prev > 0 and abs(ask - prev) / prev > 0.10:
+                return (
+                    False,
+                    f"planned limit ${ask:.4g} more than 10% from prior close ${prev:.4g}",
+                    meta,
+                )
+            return True, "", meta
+        except Exception:
+            meta["reference"] = "bid/ask"
+            return True, "", meta
+
+    last_ext = float(snap.get("last_extended_hours_trade_price") or 0)
+    last = float(snap.get("last_trade_price") or 0)
+    src = str(snap.get("last_trade_price_source") or "")
+    ref = 0.0
+    ref_name = ""
+    if last_ext > 0 and fresh:
+        ref, ref_name = last_ext, "extended last"
+    elif last > 0 and fresh and _source_is_extended(src):
+        ref, ref_name = last, "last"
+    if ref > 0:
+        limit = ref * (1.0 + cap)
+        meta["reference"] = ref_name
+        meta["suggested_limit"] = float(limit)
+        if prev > 0 and abs(limit - prev) / prev > 0.10:
+            return (
+                False,
+                f"planned limit ${limit:.4g} more than 10% from prior close ${prev:.4g}",
+                meta,
+            )
+        return True, "", meta
+
+    return (
+        False,
+        f"no broker reference price in {label}",
+        meta,
+    )
 
 
 def et_eod_overnight_decision(

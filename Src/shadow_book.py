@@ -14,6 +14,7 @@ from typing import Any, Optional
 _STATE_NAME = "shadow_book.json"
 _MAX_PENDING = 400
 _MAX_DONE = 2000
+_SAMPLE_SEC = 30 * 60  # one row per ticker/broker per 30 minutes
 
 
 def _state_path() -> str:
@@ -58,25 +59,41 @@ def record_decision(
     is_crypto: bool = False,
     reason: str = "",
     ts: Optional[float] = None,
-) -> None:
-    """Queue one ranked propose/skip/buy for later 1h/4h fill."""
+) -> bool:
+    """
+    Queue one ranked propose/skip/buy for later 1h/4h fill.
+    Samples at most one row per broker+ticker per 30 minutes (BUY always recorded).
+    Returns True when a row was stored.
+    """
     sym = str(ticker or "").upper().replace("-USD", "").strip()
     if not sym:
-        return
+        return False
     try:
         px = float(price or 0.0)
     except (TypeError, ValueError):
         px = 0.0
     if px <= 0:
-        return
+        return False
+    act = str(action or "").upper()
+    now = float(ts or time.time())
     data = _load()
     pending = list(data.get("pending") or [])
+    done = list(data.get("done") or [])
+    if act not in ("BUY", "BUY_WORKING"):
+        for row in reversed(pending + done):
+            if str(row.get("broker") or "") != str(broker or ""):
+                continue
+            if str(row.get("ticker") or "").upper() != sym:
+                continue
+            if now - float(row.get("ts") or 0) < _SAMPLE_SEC:
+                return False
+            break
     row = {
-        "id": f"{int(ts or time.time())}-{sym}-{str(action or '').upper()[:12]}",
-        "ts": float(ts or time.time()),
+        "id": f"{int(now)}-{sym}-{act[:12]}",
+        "ts": now,
         "broker": str(broker or ""),
         "ticker": sym,
-        "action": str(action or "").upper(),
+        "action": act,
         "score": float(score) if score is not None else None,
         "price": px,
         "is_crypto": bool(is_crypto),
@@ -86,10 +103,13 @@ def record_decision(
         "mfe_4h": None,
         "mae_4h": None,
         "filled_at": None,
+        "fail_count": 0,
+        "next_try_ts": 0.0,
     }
     pending.append(row)
     data["pending"] = pending[-_MAX_PENDING:]
     _save(data)
+    return True
 
 
 def _yf_forward(ticker: str, *, is_crypto: bool, entry_ts: float, entry_px: float) -> dict:
@@ -103,7 +123,6 @@ def _yf_forward(ticker: str, *, is_crypto: bool, entry_ts: float, entry_px: floa
         df = _get_yf().Ticker(sym).history(period="5d", interval="5m")
         if df is None or len(df) < 3:
             return out
-        # Align to bars at/after entry
         idx = df.index
         try:
             import pandas as pd
@@ -120,7 +139,6 @@ def _yf_forward(ticker: str, *, is_crypto: bool, entry_ts: float, entry_px: floa
         closes = after["Close"].astype(float)
         highs = after["High"].astype(float)
         lows = after["Low"].astype(float)
-        # ~12 bars/hour on 5m
         i1 = min(len(closes) - 1, 12)
         i4 = min(len(closes) - 1, 48)
         c1 = float(closes.iloc[i1])
@@ -139,22 +157,29 @@ def _yf_forward(ticker: str, *, is_crypto: bool, entry_ts: float, entry_px: floa
 def fill_due(*, now: Optional[float] = None, max_fill: int = 12) -> int:
     """
     Fill pending rows that are at least ~4h old (also writes 1h).
-    Returns number completed this pass.
+    Counts successful fills AND failed lookups toward max_fill.
+    Backs off a row after a failed lookup (5m, 15m, 60m…).
     """
     ts = float(now if now is not None else time.time())
     data = _load()
     pending = list(data.get("pending") or [])
     done = list(data.get("done") or [])
     still = []
+    attempts = 0
     filled = 0
     for row in pending:
-        if filled >= max_fill:
+        if attempts >= max_fill:
             still.append(row)
             continue
         age = ts - float(row.get("ts") or 0)
         if age < 4 * 3600 - 60:
             still.append(row)
             continue
+        next_try = float(row.get("next_try_ts") or 0)
+        if next_try > ts:
+            still.append(row)
+            continue
+        attempts += 1
         stats = _yf_forward(
             str(row.get("ticker") or ""),
             is_crypto=bool(row.get("is_crypto")),
@@ -162,7 +187,11 @@ def fill_due(*, now: Optional[float] = None, max_fill: int = 12) -> int:
             entry_px=float(row.get("price") or 0),
         )
         if stats.get("fwd_4h") is None:
-            # Keep a few retries; drop after 36h with no data
+            fails = int(row.get("fail_count") or 0) + 1
+            row["fail_count"] = fails
+            # 5m, 15m, 60m, then 2h backoff
+            delay = 300 if fails <= 1 else (900 if fails == 2 else (3600 if fails == 3 else 7200))
+            row["next_try_ts"] = ts + delay
             if age < 36 * 3600:
                 still.append(row)
             continue

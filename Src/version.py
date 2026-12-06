@@ -14,14 +14,14 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.44.0"
+__version__ = "1.44.1"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Day-trade count is off after FINRA RN 26-10; cash books still block unsettled "
-    "T+1 proceeds. Coinbase US Intro taker fee is 0.90%. Stale equity exits wait out the "
-    "first 30 minutes of the regular session. Dec 9 FOMC and Dec 10 CPI equity windows "
-    "are gated. Missing quotes cool after three misses. Shadow outcomes log 1h/4h."
+    "Working sells no longer re-fire overnight. Shadow fills run off the UI thread and "
+    "sample skips with a live price. Robinhood EXTENDED/OVERNIGHT buys need a fresh "
+    "broker quote (bid/ask or extended last) — no Yahoo volume gate. Fee session "
+    "controls and unsettled cash stay as in 1.44.0."
 )
 
 
