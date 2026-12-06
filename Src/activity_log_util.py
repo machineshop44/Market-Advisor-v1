@@ -220,7 +220,23 @@ def sell_fail_ttl_for_status(status, *, default_ttl=1800) -> int:
     # Premarket→RTH flag race: was 90s and still thrashed every portfolio pulse.
     if "hours mismatch" in low or "market hours mismatch" in low:
         return max(int(default_ttl or 1800), 30 * 60)  # ≥30m
+    if "24 hour market" in low:
+        return _seconds_until_et(7, 0)
     return int(default_ttl or 1800)
+
+
+def _seconds_until_et(hour: int, minute: int = 0) -> int:
+    """Seconds until the next HH:MM America/New_York. At least one minute."""
+    from datetime import datetime, timedelta
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
+        return 6 * 3600
+    target = now.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return max(60, int((target - now).total_seconds()))
 
 
 JUST_SOLD_HIDE_SEC = 300.0
@@ -427,6 +443,8 @@ def buy_fail_ttl_for_status(status, *, default_ttl=900) -> int:
         return max(int(default_ttl or 900), 3 * 3600)
     if "only purchase" in low or "can only purchase" in low:
         return max(int(default_ttl or 900), 6 * 3600)
+    if "24 hour market" in low:
+        return _seconds_until_et(7, 0)
     return int(default_ttl or 900)
 
 

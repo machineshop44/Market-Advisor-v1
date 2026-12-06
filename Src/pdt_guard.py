@@ -5,7 +5,9 @@ FINRA-style: 4+ day trades in 5 business days on a margin account under $25k
 can flag / restrict the account. Crypto is excluded.
 
 A day trade = buy + sell (full or partial close) of the same equity on the same
-US/Eastern calendar day.
+equity trade date. That date rolls at 20:00 ET for Robinhood and E*TRADE.
+Sunday 20:00 through Monday 20:00 is Monday. Crypto is excluded. A raw Sunday
+calendar date is not a business day.
 """
 from __future__ import annotations
 
@@ -38,7 +40,10 @@ def _et_now(ts: Optional[float] = None) -> datetime:
 
 
 def _day_key(ts: Optional[float] = None) -> str:
-    return _et_now(ts).strftime("%Y-%m-%d")
+    """Trade date rolls at 20:00 ET. Sunday 20:30 and Monday 10:00 share Monday."""
+    from market_calendar import equity_trade_date
+
+    return equity_trade_date(_et_now(ts)).strftime("%Y-%m-%d")
 
 
 def _state_path() -> str:

@@ -6,7 +6,7 @@ walk-forward bar filtering without an external dependency.
 """
 from __future__ import annotations
 
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
@@ -112,3 +112,174 @@ def regular_close_hour(d: date | None = None) -> float:
     """RTH close as fractional ET hour (16.0 normal, 13.0 on half days)."""
     ec = early_close_time(d)
     return (ec.hour + ec.minute / 60.0) if ec else 16.0
+
+
+def _clock_hours(now: datetime) -> float:
+    return now.hour + now.minute / 60.0 + now.second / 3600.0
+
+
+def equity_trade_date(when: datetime) -> date:
+    """
+    Equity day-trade date. Rolls at 20:00 ET.
+
+    Sunday 20:00 through Monday 20:00 is Monday. A timestamp before 20:00 on
+    Sunday stays that Sunday calendar date, which is not a business day.
+    """
+    d = when.date()
+    if when.hour >= 20:
+        d = d + timedelta(days=1)
+    return d
+
+
+def _session(
+    label: str,
+    *,
+    market_hours: str,
+    use_ext: bool,
+    fractional_ok: bool,
+    equity_tradeable: bool,
+) -> dict:
+    return {
+        "label": label,
+        "market_hours": market_hours,
+        "use_ext": use_ext,
+        "fractional_ok": fractional_ok,
+        "equity_tradeable": equity_tradeable,
+    }
+
+
+def equity_session_info(now: datetime) -> dict:
+    """
+    Robinhood 24 Hour Market clock in Eastern time.
+
+    Sunday before 20:00, all Saturday, and Friday from 20:00: WEEKEND.
+    Sunday 20:00 through Friday 07:00 overnight blocks: OVERNIGHT / all_day_hours,
+    whole shares. Extended stays 07:00–09:30 and 16:00–20:00. Regular is
+    09:30 until the regular close. Half days keep close→17:00, then closed
+    until 20:00. The exchange 20:00–21:00 pause is not a Robinhood close.
+    """
+    t = _clock_hours(now)
+    wd = now.weekday()
+    closed = _session(
+        "WEEKEND",
+        market_hours="regular_hours",
+        use_ext=False,
+        fractional_ok=False,
+        equity_tradeable=False,
+    )
+    if wd == 5 or (wd == 6 and t < 20.0) or (wd == 4 and t >= 20.0):
+        return closed
+    if is_nyse_holiday(now.date()):
+        return _session(
+            "HOLIDAY",
+            market_hours="regular_hours",
+            use_ext=False,
+            fractional_ok=False,
+            equity_tradeable=False,
+        )
+    if t >= 20.0 and is_nyse_holiday(now.date() + timedelta(days=1)):
+        return _session(
+            "HOLIDAY",
+            market_hours="regular_hours",
+            use_ext=False,
+            fractional_ok=False,
+            equity_tradeable=False,
+        )
+
+    try:
+        close_h = regular_close_hour(now.date())
+    except Exception:
+        close_h = 16.0
+
+    if 9.5 <= t < close_h:
+        return _session(
+            "REGULAR",
+            market_hours="regular_hours",
+            use_ext=False,
+            fractional_ok=True,
+            equity_tradeable=True,
+        )
+    if 7.0 <= t < 9.5:
+        return _session(
+            "EXTENDED",
+            market_hours="extended_hours",
+            use_ext=True,
+            fractional_ok=True,
+            equity_tradeable=True,
+        )
+    if close_h < 16.0:
+        if close_h <= t < 17.0:
+            return _session(
+                "EXTENDED",
+                market_hours="extended_hours",
+                use_ext=True,
+                fractional_ok=True,
+                equity_tradeable=True,
+            )
+        if 17.0 <= t < 20.0:
+            return _session(
+                "CLOSED",
+                market_hours="regular_hours",
+                use_ext=False,
+                fractional_ok=False,
+                equity_tradeable=False,
+            )
+    if 16.0 <= t < 19.5:
+        return _session(
+            "EXTENDED",
+            market_hours="extended_hours",
+            use_ext=True,
+            fractional_ok=True,
+            equity_tradeable=True,
+        )
+    if 19.5 <= t < 20.0:
+        return _session(
+            "EXTENDED",
+            market_hours="extended_hours",
+            use_ext=True,
+            fractional_ok=False,
+            equity_tradeable=True,
+        )
+    if t >= 20.0 or t < 7.0:
+        return _session(
+            "OVERNIGHT",
+            market_hours="all_day_hours",
+            use_ext=True,
+            fractional_ok=False,
+            equity_tradeable=True,
+        )
+    return _session(
+        "CLOSED",
+        market_hours="regular_hours",
+        use_ext=False,
+        fractional_ok=False,
+        equity_tradeable=False,
+    )
+
+
+def equity_boundary_window(now: datetime) -> str | None:
+    """
+    Session-boundary name if ``now`` falls in a one-shot wake window.
+
+    Sunday 20:00 starts the Robinhood overnight week. 09:30 and the regular
+    close stay on NYSE session days. Saturday and Friday from 20:00 do not wake.
+    """
+    sod = now.hour * 3600 + now.minute * 60 + now.second
+    if now.weekday() == 6:
+        info = equity_session_info(now)
+        if info.get("label") != "OVERNIGHT":
+            return None
+        if 20 * 3600 <= sod < 20 * 3600 + 45:
+            return "overnight"
+        return None
+    if now.weekday() >= 5 or not is_equity_session_day(now.date()):
+        return None
+    open_s = 9 * 3600 + 30 * 60
+    close_s = int(regular_close_hour(now.date()) * 3600)
+    if (open_s - 60) <= sod < (open_s - 15):
+        return "pre_open"
+    if open_s <= sod < (open_s + 30):
+        return "open"
+    if (close_s - 600) <= sod < (close_s - 555):
+        return "pre_close"
+    return None

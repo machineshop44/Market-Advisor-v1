@@ -3174,6 +3174,7 @@ class MarketAdvisorGUI(QMainWindow):
             (not is_crypto_buy)
             and broker_name == "Robinhood"
             and "Fail" in st0
+            and str(market_hours) != "all_day_hours"
             and ("hours mismatch" in st0.lower() or "market hours mismatch" in st0.lower())
         ):
             sess2 = self.get_equity_session_info()
@@ -3595,6 +3596,7 @@ class MarketAdvisorGUI(QMainWindow):
             (not is_crypto_pre)
             and broker_name == "Robinhood"
             and "Fail" in st0
+            and str(market_hours) != "all_day_hours"
             and ("hours mismatch" in st0.lower() or "market hours mismatch" in st0.lower())
         ):
             sess2 = self.get_equity_session_info()
@@ -7565,115 +7567,15 @@ class MarketAdvisorGUI(QMainWindow):
 
     def get_equity_session_info(self):
         """
-        Robinhood equity session map (Eastern Time):
-          REGULAR   9:30–16:00  — fractionals OK
-          EXTENDED  7:00–9:30 and 16:00–20:00 — fractionals OK only until 19:30 after close
-          OVERNIGHT 20:00–7:00 weekdays — whole shares only (no fractionals)
-          WEEKEND / CLOSED — no equity trading
+        Robinhood 24 Hour Market map (Eastern Time). E*TRADE still places
+        only in REGULAR; it shares this clock for the label and the PDT date.
+          REGULAR   9:30 until the regular close — fractionals OK
+          EXTENDED  7:00–9:30 and 16:00–20:00 — fractionals until 19:30
+          OVERNIGHT Sunday 20:00 through Friday 07:00 blocks — whole shares, all_day_hours
+          WEEKEND   Saturday, Sunday before 20:00, Friday from 20:00
         """
-        now = self._now_et()
-        if now.weekday() >= 5:
-            return {
-                "label": "WEEKEND",
-                "market_hours": "regular_hours",
-                "use_ext": False,
-                "fractional_ok": False,
-                "equity_tradeable": False,
-            }
-        try:
-            from market_calendar import is_nyse_holiday
-            if is_nyse_holiday(now.date()):
-                return {
-                    "label": "HOLIDAY",
-                    "market_hours": "regular_hours",
-                    "use_ext": False,
-                    "fractional_ok": False,
-                    "equity_tradeable": False,
-                }
-        except Exception:
-            pass
-
-        t = now.hour + now.minute / 60.0
-        try:
-            from market_calendar import regular_close_hour
-            close_h = regular_close_hour(now.date())
-        except Exception:
-            close_h = 16.0
-
-        # Regular market
-        if 9.5 <= t < close_h:
-            return {
-                "label": "REGULAR",
-                "market_hours": "regular_hours",
-                "use_ext": False,
-                "fractional_ok": True,
-                "equity_tradeable": True,
-            }
-
-        # Premarket extended (fractionals allowed)
-        if 7.0 <= t < 9.5:
-            return {
-                "label": "EXTENDED",
-                "market_hours": "extended_hours",
-                "use_ext": True,
-                "fractional_ok": True,
-                "equity_tradeable": True,
-            }
-
-        # Half days: after-hours runs close → 17:00 ET, then nothing until overnight.
-        if close_h < 16.0:
-            if close_h <= t < 17.0:
-                return {
-                    "label": "EXTENDED",
-                    "market_hours": "extended_hours",
-                    "use_ext": True,
-                    "fractional_ok": True,
-                    "equity_tradeable": True,
-                }
-            if 17.0 <= t < 20.0:
-                return {
-                    "label": "CLOSED",
-                    "market_hours": "regular_hours",
-                    "use_ext": False,
-                    "fractional_ok": False,
-                    "equity_tradeable": False,
-                }
-
-        # After-hours: fractionals until 7:30 PM ET; whole shares until 8:00 PM ET
-        if 16.0 <= t < 19.5:
-            return {
-                "label": "EXTENDED",
-                "market_hours": "extended_hours",
-                "use_ext": True,
-                "fractional_ok": True,
-                "equity_tradeable": True,
-            }
-        if 19.5 <= t < 20.0:
-            return {
-                "label": "EXTENDED",
-                "market_hours": "extended_hours",
-                "use_ext": True,
-                "fractional_ok": False,
-                "equity_tradeable": True,
-            }
-
-        # Overnight / 24hr market window — RH: whole shares only
-        if t >= 20.0 or t < 7.0:
-            return {
-                "label": "OVERNIGHT",
-                "market_hours": "all_day_hours",
-                "use_ext": True,
-                "fractional_ok": False,
-                "equity_tradeable": True,
-            }
-
-        return {
-            "label": "CLOSED",
-            "market_hours": "regular_hours",
-            "use_ext": False,
-            "fractional_ok": False,
-            "equity_tradeable": False,
-        }
+        from market_calendar import equity_session_info
+        return equity_session_info(self._now_et())
 
     def _sync_equity_session_state(self, session=None):
         """Clear per-session defer bookkeeping when the equity window changes."""
@@ -7735,6 +7637,7 @@ class MarketAdvisorGUI(QMainWindow):
             "pre_open": "Pre-open session check…",
             "open": "Open session check…",
             "pre_close": "Pre-close session check…",
+            "overnight": "Overnight session check…",
         }
         self.log_event(labels.get(kind, f"Session boundary check ({kind})…"))
 
@@ -7796,8 +7699,8 @@ class MarketAdvisorGUI(QMainWindow):
 
     def _maybe_session_boundary_wakeup(self, now_ts):
         """
-        Once per equity session day (ET): cycles ~60s before 9:30 open, at/just after open,
-        and ~60s before 16:00 close. Weekends and NYSE full holidays skipped.
+        Once per window: Sunday 20:00 ET overnight open, ~60s before 9:30,
+        at the open, and ~10 minutes before the regular close.
         """
         equity_armed = any(
             self.auto_trade_enabled.get(b)
@@ -7808,42 +7711,29 @@ class MarketAdvisorGUI(QMainWindow):
             return
 
         now_et = self._now_et()
-        if now_et.weekday() >= 5:
-            return
         try:
-            from market_calendar import is_equity_session_day
-            if not is_equity_session_day(now_et.date()):
-                return
+            from market_calendar import equity_boundary_window
+            kind = equity_boundary_window(now_et)
         except Exception:
-            pass
+            kind = None
+        if not kind:
+            return
 
         day = now_et.date()
         fired = self._session_wakeup_fired
         if fired.get("day") != day:
             self._session_wakeup_fired = {
-                "day": day, "pre_open": False, "open": False, "pre_close": False,
+                "day": day,
+                "pre_open": False,
+                "open": False,
+                "pre_close": False,
+                "overnight": False,
             }
             fired = self._session_wakeup_fired
-
-        sod = now_et.hour * 3600 + now_et.minute * 60 + now_et.second
-        open_s = 9 * 3600 + 30 * 60   # 09:30 ET
-        try:
-            from market_calendar import regular_close_hour
-            close_s = int(regular_close_hour(day) * 3600)   # 16:00 ET, 13:00 on half days
-        except Exception:
-            close_s = 16 * 3600
-
-        # ~45s windows so the 1Hz director catches each once without spam
-        if not fired["pre_open"] and (open_s - 60) <= sod < (open_s - 15):
-            fired["pre_open"] = True
-            self._enqueue_session_boundary_cycles("pre_open", now_ts)
-        elif not fired["open"] and open_s <= sod < (open_s + 30):
-            fired["open"] = True
-            self._enqueue_session_boundary_cycles("open", now_ts)
-        # Session flatten clock ~15:50 ET (was ~15:59) so ET flatten / RH stop repair have runway
-        elif not fired["pre_close"] and (close_s - 600) <= sod < (close_s - 555):
-            fired["pre_close"] = True
-            self._enqueue_session_boundary_cycles("pre_close", now_ts)
+        if fired.get(kind):
+            return
+        fired[kind] = True
+        self._enqueue_session_boundary_cycles(kind, now_ts)
 
     def update_market_status(self):
         """Broker-aware session label. Coinbase/crypto is 24/7; equities follow US hours."""
@@ -7889,11 +7779,11 @@ class MarketAdvisorGUI(QMainWindow):
             f"padding: {ui_px(2)}px {ui_px(10)}px {ui_px(2)}px {ui_px(8)}px;"
         )
         self.market_status_lbl.setToolTip(
-            "Robinhood / E*TRADE equities (ET):\n"
+            "Robinhood equities (ET):\n"
             "• Regular 9:30am–4pm — fractionals OK\n"
             "• Extended 7–9:30am & 4–8pm — fractionals until ~7:30pm after-hours\n"
-            "• Overnight 8pm–7am — whole shares only (no fractionals)\n"
-            "Coinbase crypto trades 24/7."
+            "• 24 Hour Market: Sunday 8pm through Friday 8pm — whole shares, 8pm–7am\n"
+            "E*TRADE places only 9:30am–4pm. Coinbase crypto trades 24/7."
             if view != "Coinbase"
             else "Coinbase Advanced crypto markets are open 24/7."
         )
@@ -13921,17 +13811,33 @@ class MarketAdvisorGUI(QMainWindow):
             if name == "E*TRADE":
                 if not bool(self.settings.get("etrade_arm_intent", False)):
                     continue
-                if not manual.get(name):
+                et = self.brokers.get("E*TRADE")
+                exp = 0.0
+                try:
+                    exp = float(getattr(et, "token_expires_at", 0) or 0)
+                except (TypeError, ValueError):
+                    exp = 0.0
+                if exp <= 0:
+                    try:
+                        exp = float((self.settings or {}).get("etrade_token_expires_at") or 0)
+                    except (TypeError, ValueError):
+                        exp = 0.0
+                token_dead = exp > 0 and float(now_ts or time.time()) >= exp
+                if not (manual.get(name) or token_dead):
                     continue
-                how = "reauthorize in Settings (or Companion)"
+                msg = (
+                    "⏰ E*TRADE is still expired and the open is at 9:30 ET. "
+                    "A login from before midnight does not cover this open. "
+                    "Reauthorize in Settings or the Companion before 9:30."
+                )
             else:
                 if not (manual.get(name) or soft_dead.get(name)):
                     continue
                 how = "log in again in Settings → Brokers"
-            msg = (
-                f"⏰ {name} still needs reauth and the open is at 9:30 ET — "
-                f"{how} so it re-arms for the session."
-            )
+                msg = (
+                    f"⏰ {name} still needs reauth and the open is at 9:30 ET — "
+                    f"{how} so it re-arms for the session."
+                )
             self.log_event(f"[REAUTH] [{name}] {msg}")
             self.send_discord_alert(msg, urgent=True, prefix="[REAUTH]", broker=name)
 
@@ -15434,19 +15340,10 @@ class MarketAdvisorGUI(QMainWindow):
         self._session_banner_target = "E*TRADE"
         self.reauth_btn.setText("Reauth E*TRADE")
         self.reauth_banner_lbl.setText(
-            f"E*TRADE daily token expires in ~{mins}m (midnight ET). "
-            "Reauth early to avoid a dead session."
+            f"E*TRADE token dies at midnight ET (~{mins}m). "
+            "A login before midnight does not cover the next open. "
+            "Reauth after midnight, before 9:30."
         )
-        if mins <= 30 and not getattr(self, "_reauth_nudge_sent", {}).get("E*TRADE_SOON"):
-            if not hasattr(self, "_reauth_nudge_sent"):
-                self._reauth_nudge_sent = _blank_broker_map(False)
-            self._reauth_nudge_sent["E*TRADE_SOON"] = True
-            self.send_discord_alert(
-                f"E*TRADE token expires in ~{mins}m — consider reauth now.",
-                urgent=True,
-                prefix="[REAUTH]",
-                broker="E*TRADE",
-            )
 
     def _refresh_portfolio_heat(self):
         """Update Home heat strip + DD / $-loss chips from balances + open risk estimate."""
@@ -16863,10 +16760,20 @@ class MarketAdvisorGUI(QMainWindow):
             if self._broker_supports(broker_name, "supports_equities"):
                 if not self.is_equity_session_active():
                     sess = self.get_equity_session_info().get("label", "?")
+                    if sess == "OVERNIGHT":
+                        wait_msg = (
+                            f"[{broker_name}] 24 Hour Market is open (whole shares). "
+                            "The equity scan runs at the session open — "
+                            "PORTFOLIO sells still run."
+                        )
+                    else:
+                        wait_msg = (
+                            f"[{broker_name}] Equity buy engines wait for REGULAR/EXTENDED "
+                            f"(now {sess}) — PORTFOLIO sells still run 24/7."
+                        )
                     self._throttled_log(
                         f"{broker_name}:equity_session_wait",
-                        f"[{broker_name}] Equity buy engines wait for REGULAR/EXTENDED "
-                        f"(now {sess}) — PORTFOLIO sells still run 24/7.",
+                        wait_msg,
                         cooldown_sec=1800,
                     )
                     # Stamp so we do not re-check every 1s director tick after hours

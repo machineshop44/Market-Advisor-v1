@@ -27,6 +27,7 @@ class TestEntryRegimeOk(unittest.TestCase):
     def test_balanced_crypto_requires_btc_gate(self):
         import scoring
         with patch("scoring.crypto_turbulence_ok", return_value=(True, "")), \
+             patch("scoring.crypto_downtrend_bounce_block", return_value=(True, "")), \
              patch("scoring.market_regime_ok", return_value=(False, "blocked")):
             ok, why = scoring.entry_regime_ok(is_crypto=True, posture="balanced", allow_when_blocked=False)
         self.assertFalse(ok)
@@ -35,6 +36,7 @@ class TestEntryRegimeOk(unittest.TestCase):
     def test_safer_crypto_requires_btc_gate(self):
         import scoring
         with patch("scoring.crypto_turbulence_ok", return_value=(True, "")), \
+             patch("scoring.crypto_downtrend_bounce_block", return_value=(True, "")), \
              patch("scoring.market_regime_ok", return_value=(False, "DO NOT BUY (Regime: BTC 1H Downtrend)")):
             ok, why = scoring.entry_regime_ok(is_crypto=True, posture="safer", allow_when_blocked=False)
         self.assertFalse(ok)
@@ -43,6 +45,7 @@ class TestEntryRegimeOk(unittest.TestCase):
     def test_aggressive_crypto_skips_btc_gate(self):
         import scoring
         with patch("scoring.crypto_turbulence_ok", return_value=(True, "")), \
+             patch("scoring.crypto_downtrend_bounce_block", return_value=(True, "")), \
              patch("scoring.market_regime_ok", return_value=(False, "blocked")):
             ok, why = scoring.entry_regime_ok(is_crypto=True, posture="aggressive", allow_when_blocked=False)
         self.assertTrue(ok)

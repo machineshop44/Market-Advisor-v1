@@ -45,6 +45,7 @@ class TestCryptoTurbulenceAndRegime(unittest.TestCase):
     def test_balanced_crypto_requires_btc_regime(self):
         import scoring
         with patch("scoring.crypto_turbulence_ok", return_value=(True, "")), \
+             patch("scoring.crypto_downtrend_bounce_block", return_value=(True, "")), \
              patch("scoring.market_regime_ok", return_value=(False, "DO NOT BUY (Regime: BTC 1H Downtrend)")):
             ok, why = scoring.entry_regime_ok(
                 is_crypto=True, posture="balanced", allow_when_blocked=False
@@ -55,6 +56,7 @@ class TestCryptoTurbulenceAndRegime(unittest.TestCase):
     def test_aggressive_crypto_skips_btc_regime_but_not_turbulence(self):
         import scoring
         with patch("scoring.crypto_turbulence_ok", return_value=(True, "")), \
+             patch("scoring.crypto_downtrend_bounce_block", return_value=(True, "")), \
              patch("scoring.market_regime_ok", return_value=(False, "blocked")):
             ok, why = scoring.entry_regime_ok(
                 is_crypto=True, posture="aggressive", allow_when_blocked=False

@@ -1229,6 +1229,7 @@ def sell_status_should_backoff(status: str) -> bool:
             "fractional",
             "hours mismatch",
             "market hours mismatch",
+            "24 hour market",
             "no rh crypto quote",
             "soft-dead",
             "api gap",
@@ -1274,6 +1275,7 @@ def buy_status_should_backoff(status: str) -> bool:
         # RH position cap (GRAB/AMC 10/16: retried every cycle from 07:23–09:18).
         "only purchase",
         "can only purchase",
+        "24 hour market",
     )
     return any(n in low for n in needles)
 

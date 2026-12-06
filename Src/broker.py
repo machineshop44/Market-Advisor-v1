@@ -28,6 +28,38 @@ def _as_dict(v):
     return v if isinstance(v, dict) else {}
 
 
+def rh_not_on_24h_list(res) -> bool:
+    """True when Robinhood rejected the name for the 24 Hour Market."""
+    if isinstance(res, dict):
+        if res.get("id") and str(res.get("state") or "").lower() in (
+            "queued", "confirmed", "filled", "partially_filled", "unconfirmed",
+        ):
+            return False
+        parts = []
+        for key in (
+            "detail", "error", "message", "msg", "non_field_errors",
+            "reason", "reject_reason",
+        ):
+            val = res.get(key)
+            if val:
+                parts.append(str(val))
+        text = " ".join(parts) if parts else ("" if res.get("id") else str(res))
+    else:
+        text = str(res or "")
+    low = text.lower()
+    if any(p in low for p in ("24 hour", "24-hour", "24hour")):
+        return True
+    if any(p in low for p in ("all day", "all-day", "all_day")) and any(
+        w in low for w in ("not ", "n't", "ineligible", "cannot", "can't", "unavailable", "unable")
+    ):
+        return True
+    if "overnight" in low and any(
+        w in low for w in ("not ", "n't", "ineligible", "cannot", "can't", "unavailable")
+    ):
+        return True
+    return False
+
+
 def rh_crypto_collar_price(raw_price, tick, side):
     """RH market-order collar on the pair's price tick: sells round down, buys up."""
     try:
@@ -1098,6 +1130,66 @@ class RobinhoodAdapter(BaseBroker):
 
         return request_post(orders_url(), payload, jsonify_data=True)
 
+    def _rh_24h_blocked(self):
+        blocked = getattr(self, "_rh_24h_blocked_names", None)
+        if blocked is None:
+            blocked = set()
+            self._rh_24h_blocked_names = blocked
+        return blocked
+
+    def _rh_remember_24h_reject(self, ticker, res):
+        """Cancel a rejected 24 Hour Market ticket and remember the name."""
+        if not rh_not_on_24h_list(res):
+            return False
+        oid = res.get("id") if isinstance(res, dict) else None
+        if oid:
+            try:
+                self.cancel_order(oid, is_crypto=False)
+            except Exception:
+                pass
+        self._rh_24h_blocked().add(str(ticker).upper())
+        return True
+
+    def _rh_submit_all_day_limit(self, ticker, side, qty, limit_price):
+        """
+        Whole-share GFD limit with market_hours=all_day_hours.
+
+        robin_stocks order_buy_limit / order_sell_limit cannot pass market_hours,
+        so an overnight ticket would sit as an extended-hours limit until 7:00.
+        Returns ('skip', message) or ('order', response).
+        """
+        sym = str(ticker).upper()
+        if sym in self._rh_24h_blocked():
+            return "skip", f"Skipped: {sym} is not on the Robinhood 24 Hour Market list"
+        res = r.order(
+            symbol=sym,
+            quantity=int(qty),
+            side=side,
+            limitPrice=limit_price,
+            stopPrice=None,
+            account_number=None,
+            timeInForce="gfd",
+            extendedHours=True,
+            jsonify=True,
+            market_hours="all_day_hours",
+        )
+        if self._rh_remember_24h_reject(sym, res):
+            return "skip", f"Skipped: {sym} is not on the Robinhood 24 Hour Market list"
+        if isinstance(res, dict) and res.get("id"):
+            echoed = str(res.get("market_hours") or "").lower()
+            if echoed in ("extended_hours", "regular_hours"):
+                try:
+                    self.cancel_order(res.get("id"), is_crypto=False)
+                except Exception:
+                    pass
+                self._rh_24h_blocked().add(sym)
+                return (
+                    "skip",
+                    f"Skipped: {sym} is not on the Robinhood 24 Hour Market "
+                    f"(order was not accepted as all_day_hours)",
+                )
+        return "order", res
+
     def place_buy_order(self, ticker, asset_type, price, trade_dollars, offset_pct, use_ext_hours,
                         market_hours="regular_hours", allow_fractional=True):
         is_crypto = "crypto" in asset_type.lower() or is_known_crypto(ticker)
@@ -1211,6 +1303,8 @@ class RobinhoodAdapter(BaseBroker):
 
         # Prefer dollar fractional when RH allows it for this session.
         # Overnight / late extended: fractionals OFF — whole-share limit only.
+        if str(market_hours) == "all_day_hours":
+            allow_fractional = False
         if allow_fractional:
             try:
                 want_ext = bool(use_ext_hours or market_hours == "extended_hours")
@@ -1284,20 +1378,48 @@ class RobinhoodAdapter(BaseBroker):
                 None,
             )
         limit_price = round(price * (1.0 + offset_pct), 4 if price < 1.0 else 2)
-        res = r.order_buy_limit(
-            symbol=ticker,
-            quantity=qty_to_buy,
-            limitPrice=limit_price,
-            timeInForce="gfd",
-            extendedHours=True,
-        )
+        if str(market_hours) == "all_day_hours":
+            kind, payload = self._rh_submit_all_day_limit(ticker, "buy", qty_to_buy, limit_price)
+            if kind == "skip":
+                return payload, 0.0, None
+            res = payload
+        else:
+            res = r.order_buy_limit(
+                symbol=ticker,
+                quantity=qty_to_buy,
+                limitPrice=limit_price,
+                timeInForce="gfd",
+                extendedHours=True,
+            )
         if isinstance(res, dict) and ("id" in res or "state" in res):
             oid = res.get("id")
             conf, state = self.confirm_order(oid, is_crypto=False, timeout_sec=45) if oid else (False, "unknown")
+            if (
+                str(market_hours) == "all_day_hours"
+                and oid
+                and not conf
+                and str(state).lower() in ("rejected", "failed", "cancelled", "canceled")
+            ):
+                try:
+                    self.cancel_order(oid, is_crypto=False)
+                except Exception:
+                    pass
+                return (
+                    f"Fail: Robinhood rejected the overnight order ({state})",
+                    0.0,
+                    None,
+                )
             if oid and not conf:
                 return self._rh_cancel_unfilled(oid, state, is_crypto=False)
             tag = "Filled" if conf else f"Pending/{state}"
-            return f"Buy Limit Ext {tag} ({qty_to_buy})", (qty_to_buy * limit_price), oid
+            label = "24h" if str(market_hours) == "all_day_hours" else "Ext"
+            return f"Buy Limit {label} {tag} ({qty_to_buy})", (qty_to_buy * limit_price), oid
+        if str(market_hours) == "all_day_hours" and self._rh_remember_24h_reject(ticker, res):
+            return (
+                f"Skipped: {str(ticker).upper()} is not on the Robinhood 24 Hour Market list",
+                0.0,
+                None,
+            )
         return f"Fail: {res}", 0.0, None
 
     def _rh_cancel_unfilled(self, oid, state, *, is_crypto=False):
@@ -1507,6 +1629,8 @@ class RobinhoodAdapter(BaseBroker):
         sellable, _iid, why_blocked = self._rh_equity_sellable(ticker)
         if not sellable:
             return f"Skipped: {why_blocked}", None
+        if str(market_hours) == "all_day_hours":
+            allow_fractional = False
 
         def _is_instrument_miss(err):
             e = str(err or "").lower()
@@ -1552,6 +1676,45 @@ class RobinhoodAdapter(BaseBroker):
         # Whole-share-only path. offset<=0 → market; else limit with cancel→market on timeout.
         if self._qty_is_whole_shares(shares_val):
             qty_to_sell = int(Decimal(str(shares_val)).to_integral_value())
+
+            if str(market_hours) == "all_day_hours":
+                slip = max(float(offset_pct or 0), 0.001)
+                limit_price = round(price * (1.0 - slip), 4 if price < 1.0 else 2)
+                kind, payload = self._rh_submit_all_day_limit(
+                    ticker, "sell", qty_to_sell, limit_price,
+                )
+                if kind == "skip":
+                    return payload, None
+                res = payload
+                if isinstance(res, dict) and ("id" in res or "state" in res):
+                    oid = res.get("id")
+                    conf, state = (
+                        self.confirm_order(oid, is_crypto=False, timeout_sec=45)
+                        if oid else (False, "unknown")
+                    )
+                    if conf:
+                        return _peel_tag(f"{all_tag} Filled ({qty_to_sell})"), oid
+                    if oid and str(state).lower() in (
+                        "rejected", "failed", "cancelled", "canceled",
+                    ):
+                        try:
+                            self.cancel_order(oid, is_crypto=False)
+                        except Exception:
+                            pass
+                        return (
+                            f"Fail: Robinhood rejected the overnight sell ({state})",
+                            None,
+                        )
+                    return _peel_tag(
+                        f"{all_tag} Limit 24h pending fill ({state}; left working) "
+                        f"({qty_to_sell})"
+                    ), oid
+                if self._rh_remember_24h_reject(ticker, res):
+                    return (
+                        f"Skipped: {str(ticker).upper()} is not on the Robinhood 24 Hour Market list",
+                        None,
+                    )
+                return f"Fail: {res}", None
 
             def _rh_market_sell(why_tag=""):
                 res_m = r.order_sell_market(

@@ -14,9 +14,10 @@ def test_soft_gate_allows_mild_dip():
 
 
 def test_soft_gate_blocks_clear_downtrend():
-    ok, why = scoring.spy_soft_regime_ok(lambda: (-0.006, -0.002))
+    no_fut = lambda: None
+    ok, why = scoring.spy_soft_regime_ok(lambda: (-0.006, -0.002), futures_fn=no_fut)
     assert not ok and "Regime" in why and "1H trend" in why
-    ok, why = scoring.spy_soft_regime_ok(lambda: (0.001, -0.011))
+    ok, why = scoring.spy_soft_regime_ok(lambda: (0.001, -0.011), futures_fn=no_fut)
     assert not ok and "on the day" in why
 
 

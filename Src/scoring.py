@@ -696,22 +696,155 @@ def _spy_soft_snapshot():
     return snap
 
 
-def spy_soft_regime_ok(snapshot_fn=None):
+# A one-day dip inside these bands can reopen when ES futures actually turn.
+# Deeper than this stays shut even if futures bounce.
+SPY_MINOR_EMA_FLOOR = -0.015
+SPY_MINOR_DAY_FLOOR = -0.025
+FUTURES_RECLAIM_4H = 0.004
+FUTURES_RECLAIM_DAY = -0.005
+CRYPTO_DOWNTREND_LOOKBACK = -0.08
+CRYPTO_TURN_4H = 0.02
+_futures_impulse_cache: dict = {}
+_btc_swing_cache: dict = {}
+
+
+def _symbol_returns(symbol, *, hourly_back=5, daily_back=10):
+    """(last/hourly_back-ago, last/oldest daily) or None. Cached by the caller."""
+    try:
+        yf = _get_yf()
+        hourly = _closed_bars(yf.Ticker(symbol).history(period="5d", interval="60m"))
+        daily = _closed_bars(yf.Ticker(symbol).history(period="1mo", interval="1d"))
+    except Exception:
+        return None
+    try:
+        if hourly is None or daily is None or len(hourly) < hourly_back or len(daily) < 2:
+            return None
+        hc = hourly["Close"]
+        dc = daily["Close"]
+        hret = float(hc.iloc[-1]) / float(hc.iloc[-hourly_back]) - 1.0
+        d0 = float(dc.iloc[-daily_back]) if len(dc) >= daily_back else float(dc.iloc[0])
+        if d0 <= 0 or float(hc.iloc[-hourly_back]) <= 0:
+            return None
+        dret = float(dc.iloc[-1]) / d0 - 1.0
+        day = float(dc.iloc[-1]) / float(dc.iloc[-2]) - 1.0
+        return (hret, dret, day)
+    except Exception:
+        return None
+
+
+def equity_futures_impulse():
+    """(ES 4h return, ES last-session return) or None when the future is dark."""
+    now = time.time()
+    hit = _futures_impulse_cache.get("es")
+    if hit and now - float(hit[0] or 0) < 90.0:
+        return hit[1]
+    raw = _symbol_returns("ES=F", hourly_back=5, daily_back=2)
+    snap = (raw[0], raw[2]) if raw else None
+    _futures_impulse_cache["es"] = (now, snap)
+    return snap
+
+
+def btc_swing_snapshot():
+    """(BTC ~10d return, BTC 4h return) or None."""
+    now = time.time()
+    hit = _btc_swing_cache.get("btc")
+    if hit and now - float(hit[0] or 0) < 90.0:
+        return hit[1]
+    raw = _symbol_returns("BTC-USD", hourly_back=5, daily_back=10)
+    snap = (raw[1], raw[0]) if raw else None
+    _btc_swing_cache["btc"] = (now, snap)
+    return snap
+
+
+def crypto_downtrend_bounce_block(snapshot_fn=None):
+    """
+    Block a crypto entry when BTC is still down hard on the multi-day trend
+    and the last 4 hours are only a small bounce. A real turn (4h >= +2%)
+    falls through to the existing 1H gate and the fee bar.
+    """
+    snap = (snapshot_fn or btc_swing_snapshot)()
+    if not snap:
+        return True, ""
+    try:
+        ret_10d, ret_4h = float(snap[0]), float(snap[1])
+    except (TypeError, ValueError):
+        return True, ""
+    if ret_10d <= CRYPTO_DOWNTREND_LOOKBACK and ret_4h < CRYPTO_TURN_4H:
+        return False, (
+            f"DO NOT BUY (Regime: BTC {ret_10d*100:+.1f}% over 10d, "
+            f"4h {ret_4h*100:+.1f}% — bounce inside a downtrend)"
+        )
+    return True, ""
+
+
+def tape_context_note():
+    """One line for the advisor. Empty when the tape cannot be read."""
+    parts = []
+    try:
+        spy = _spy_soft_snapshot()
+        if spy:
+            dist, day_ret = spy
+            parts.append(
+                f"SPY {day_ret*100:+.1f}% last session, {dist*100:+.1f}% vs 1H trend"
+            )
+    except Exception:
+        pass
+    try:
+        es = equity_futures_impulse()
+        if es:
+            h4, day = es
+            parts.append(f"ES futures {day*100:+.1f}% last session, {h4*100:+.1f}% over 4h")
+    except Exception:
+        pass
+    try:
+        btc = btc_swing_snapshot()
+        if btc:
+            ret_10d, ret_4h = btc
+            parts.append(f"BTC {ret_10d*100:+.1f}% over 10d, {ret_4h*100:+.1f}% over 4h")
+    except Exception:
+        pass
+    if not parts:
+        return ""
+    return "Tape: " + "; ".join(parts) + "."
+
+
+def spy_soft_regime_ok(snapshot_fn=None, futures_fn=None):
     """
     Small-book equity gate: block only when SPY is clearly falling. The strict
     2-closes-above-EMA20 gate was shut 62% of RTH hours (9/15–10/15, all of 10/13–10/15)
     while a 3-month small-cap basket did only ~0.14pt better on 2h returns when it was
     open. Falls back to the strict gate when Yahoo is unavailable.
+
+    A minor dip (not through the deeper floors) can reopen when ES futures have
+    turned up. Friday's cash print stays shut while the future is still red.
     """
     snap = (snapshot_fn or _spy_soft_snapshot)()
     if snap is None:
         return market_regime_ok(is_crypto=False)
     dist, day_ret = snap
-    if dist < SPY_SOFT_EMA_FLOOR:
-        return False, f"DO NOT BUY (Regime: SPY {dist*100:+.2f}% vs 1H trend)"
-    if day_ret <= SPY_SOFT_DAY_FLOOR:
-        return False, f"DO NOT BUY (Regime: SPY {day_ret*100:+.2f}% on the day)"
-    return True, ""
+    ema_broke = dist < SPY_SOFT_EMA_FLOOR
+    day_broke = day_ret <= SPY_SOFT_DAY_FLOOR
+    if not ema_broke and not day_broke:
+        return True, ""
+    if ema_broke:
+        reason = f"DO NOT BUY (Regime: SPY {dist*100:+.2f}% vs 1H trend)"
+    else:
+        reason = f"DO NOT BUY (Regime: SPY {day_ret*100:+.2f}% on the day)"
+    major = dist < SPY_MINOR_EMA_FLOOR or day_ret <= SPY_MINOR_DAY_FLOOR
+    if not major:
+        impulse = (futures_fn or equity_futures_impulse)()
+        try:
+            h4, fut_day = float(impulse[0]), float(impulse[1])
+        except (TypeError, ValueError, IndexError):
+            h4 = fut_day = None
+        if (
+            h4 is not None
+            and h4 >= FUTURES_RECLAIM_4H
+            and fut_day is not None
+            and fut_day > FUTURES_RECLAIM_DAY
+        ):
+            return True, ""
+    return False, reason
 
 
 def entry_regime_ok(is_crypto=False, posture=None, *, allow_when_blocked=False, ticker=None):
@@ -732,6 +865,9 @@ def entry_regime_ok(is_crypto=False, posture=None, *, allow_when_blocked=False, 
         tok, tw = crypto_turbulence_ok()
         if not tok:
             return False, tw
+        bok, bw = crypto_downtrend_bounce_block()
+        if not bok:
+            return False, bw
         if not crypto_regime_required(posture):
             return True, ""
     elif not equity_regime_required(posture):

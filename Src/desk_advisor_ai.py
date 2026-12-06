@@ -540,6 +540,15 @@ def build_research_pack(proposal: dict, context: dict | None = None) -> dict:
         pass
     if proposal.get("regime_caution"):
         pack["notes"].append("local regime caution on this name")
+    try:
+        from scoring import tape_context_note
+
+        tape = tape_context_note()
+        if tape:
+            pack["notes"].append(tape)
+            pack["tape"] = tape
+    except Exception:
+        pass
 
     _research_cache[tick] = (now, pack)
     return dict(pack)
