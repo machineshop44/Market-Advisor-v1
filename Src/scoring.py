@@ -2706,7 +2706,7 @@ def risk_sizing_breakdown(equity, buying_power, stop_distance_pct, alloc_ceiling
     min_d = float(min_dollars or 5.0)
     out["min_dollars"] = min_d
     if bp <= 0:
-        out["skip_reason"] = "no buying power / invalid stop"
+        out["skip_reason"] = "no buying power"
         return out
 
     try:

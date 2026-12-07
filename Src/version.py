@@ -14,14 +14,13 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.45.0"
+__version__ = "1.45.1"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Desk modes: Swing/Risk Desk (default) vs opt-in Intraday (equities R-ladder, "
-    "hard-separated — no CRYPTO/CORE/PENNY blend). PORTFOLIO exits labeled "
-    "[TTP]/Hard Stop]/Stale]/EOD]. Regime chip says blocked on purpose. "
-    "Intraday buys need ≥$2000 sleeve. Fee bars unchanged."
+    "Settings: Desk mode above Risk Posture; cost basis collapsed; Home ACH/Idle "
+    "chips; radar prefers regime/weekend copy over fake no-BP; Advisor packet "
+    "includes desk_mode + sleeve gate. Fee bars unchanged."
 )
 
 

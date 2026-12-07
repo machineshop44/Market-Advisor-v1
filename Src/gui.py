@@ -6227,7 +6227,8 @@ class MarketAdvisorGUI(QMainWindow):
         return out
 
     def _format_trader_context_home(self, ctx_map: dict | None = None) -> str:
-        """One-line Home summary: day P&L + can-buy / deployed / blockers."""
+        """Compact Home summary — detail lives on ACH/Idle/regime chips."""
+        self._refresh_home_status_chips(ctx_map)
         bals = getattr(self, "_last_balance_totals", {}) or {}
         day_pnl = 0.0
         try:
@@ -6239,43 +6240,83 @@ class MarketAdvisorGUI(QMainWindow):
         except (TypeError, ValueError, AttributeError):
             day_pnl = 0.0
         pnl_s = f"{day_pnl:+.2f}" if abs(day_pnl) >= 0.005 else "0.00"
-        rows = [f"Day {pnl_s}"]
+        bits = [f"Day {pnl_s}"]
         for name in BROKER_NAMES:
             ctx = (ctx_map or {}).get(name) or {}
             if not ctx:
                 continue
             if ctx.get("auto_ready"):
-                flag = "can buy"
+                flag = "buy"
             elif ctx.get("regime_blocks_entry") and ctx.get("can_place_new_buy"):
-                flag = "blocked on purpose"
+                flag = "regime"
             elif any(b.get("code") == "fully_deployed" for b in (ctx.get("blockers") or [])):
-                flag = "deployed"
-            elif ctx.get("can_place_new_buy"):
-                flag = "paused"
+                flag = "full"
             else:
-                flag = "blocked"
+                flag = "idle"
             bp = float(ctx.get("buying_power") or 0)
-            max_sh = float(ctx.get("max_affordable_share_price") or 0)
-            posture = str(ctx.get("posture_label") or ctx.get("posture") or "?")
-            blockers = ctx.get("blockers") or []
-            tail = ""
-            if blockers:
-                code = blockers[0].get("code") or ""
+            bits.append(f"{name[:2]} {flag} ${bp:.0f}")
+        return " · ".join(bits) if len(bits) > 1 else "Desk context — no broker data yet"
+
+    def _refresh_home_status_chips(self, ctx_map: dict | None = None):
+        """ACH / idle chips so Portfolio Heat is not one long paragraph."""
+        ctx_map = ctx_map or getattr(self, "_last_trader_context", None) or {}
+        sess_lbl = ""
+        try:
+            sess_lbl = str((self.get_equity_session_info() or {}).get("label") or "").upper()
+        except Exception:
+            sess_lbl = ""
+        ach = getattr(self, "home_ach_chip", None)
+        idle = getattr(self, "home_idle_chip", None)
+        if ach is not None:
+            if sess_lbl in ("WEEKEND", "HOLIDAY", "CLOSED"):
+                ach.setText(f"ACH: paused ({sess_lbl or 'WEEKEND'})")
+                ach.setStyleSheet(
+                    f"font-size: {ui_px(11)}px; font-weight: 600; color: #EF6C00; "
+                    f"padding: {ui_px(2)}px {ui_px(8)}px;"
+                )
+            else:
+                ach.setText("ACH: ok")
+                ach.setStyleSheet(
+                    f"font-size: {ui_px(11)}px; font-weight: 600; color: #2E7D32; "
+                    f"padding: {ui_px(2)}px {ui_px(8)}px;"
+                )
+        if idle is None:
+            return
+        reason = ""
+        for name, ctx in (ctx_map or {}).items():
+            if not isinstance(ctx, dict):
+                continue
+            if ctx.get("regime_blocks_entry"):
+                reason = f"regime blocked ({name})"
+                break
+            idle_why = str(ctx.get("idle_reason") or "").strip()
+            if idle_why:
+                reason = f"{name}: {idle_why[:40]}"
+                break
+            for b in ctx.get("blockers") or []:
+                code = str((b or {}).get("code") or "")
                 if code in ("regime_equity", "regime_crypto"):
-                    tail = (
-                        f" — blocked on purpose: "
-                        f"{blockers[0].get('message', '')[:36]}"
-                    )
-                elif code == "fully_deployed":
-                    tail = " — fully deployed (exits/deposit)"
-                else:
-                    tail = f" — {blockers[0].get('message', '')[:44]}"
-            elif ctx.get("small_book"):
-                tail = " — breakouts first"
-            rows.append(
-                f"{flag} {name}: ${bp:.0f} BP · ≤${max_sh:.0f}/sh · {posture}{tail}"
+                    reason = "regime blocked (on purpose)"
+                    break
+                if code == "fully_deployed":
+                    reason = f"{name} fully deployed"
+                    break
+            if reason:
+                break
+        if not reason and sess_lbl in ("WEEKEND", "HOLIDAY"):
+            reason = f"weekend equities wait ({sess_lbl})"
+        if reason:
+            idle.setText(f"Idle: {reason[:48]}")
+            idle.setStyleSheet(
+                f"font-size: {ui_px(11)}px; font-weight: 600; color: #C62828; "
+                f"padding: {ui_px(2)}px {ui_px(8)}px;"
             )
-        return "  |  ".join(rows) if len(rows) > 1 else "Desk context — no broker data yet"
+        else:
+            idle.setText("Idle: —")
+            idle.setStyleSheet(
+                f"font-size: {ui_px(11)}px; font-weight: 600; "
+                f"padding: {ui_px(2)}px {ui_px(8)}px;"
+            )
 
     def _set_home_coach_line(self, message: str):
         if hasattr(self, "home_coach_lbl"):
@@ -6348,6 +6389,28 @@ class MarketAdvisorGUI(QMainWindow):
         ctx["allow_buys_when_regime_blocked"] = bool(
             self.settings.get("allow_buys_when_regime_blocked", False)
         )
+        # Enrich in-app Desk Advisor packet (not the nightly handoff file)
+        try:
+            import desk_mode as dm
+            ctx["desk_mode"] = dm.normalize_mode(self.settings)
+            ctx["desk_mode_label"] = dm.mode_label(self.settings)
+            try:
+                eq = float(ctx.get("equity") or 0)
+            except (TypeError, ValueError):
+                eq = 0.0
+            ok_arm, why_arm = dm.intraday_can_arm_buys(
+                equity=eq, settings=self.settings, broker_name=broker_name,
+            )
+            ctx["intraday_buys_ok"] = bool(ok_arm)
+            ctx["intraday_gate"] = why_arm or ""
+            ctx["desk_home_line"] = dm.mode_home_line(self.settings, equity=eq)
+        except Exception:
+            pass
+        try:
+            sess = self.get_equity_session_info() or {}
+            ctx["equity_session_label"] = str(sess.get("label") or ctx.get("session") or "")
+        except Exception:
+            pass
         return ctx
 
     def _advisor_auto_apply_rails_ok(self, broker_name: str, proposal: dict | None = None) -> tuple[bool, str]:
@@ -8800,15 +8863,24 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_pnl_chip = QLabel("Scoreboard: —")
         self.home_frac_chip = QLabel("Frac: —")
         self.home_locked_chip = QLabel("Locked: —")
+        self.home_ach_chip = QLabel("ACH: —")
+        self.home_idle_chip = QLabel("Idle: —")
         for chip in (
             self.home_dd_chip, self.home_loss_chip, self.home_regime_chip, self.home_stops_chip,
             self.home_overnight_chip, self.home_shadow_chip, self.home_fill_chip,
             self.home_pnl_chip, self.home_frac_chip, self.home_locked_chip,
+            self.home_ach_chip, self.home_idle_chip,
         ):
             chip.setStyleSheet(
                 f"font-size: {ui_px(11)}px; font-weight: 600; padding: {ui_px(2)}px {ui_px(8)}px;"
             )
             chip_row.addWidget(chip)
+        self.home_ach_chip.setToolTip(
+            "Weekend/holiday ACH coaching — paused while equity buys are gated."
+        )
+        self.home_idle_chip.setToolTip(
+            "Why buy engines are idle (regime, weekend, min book, BP)."
+        )
         self.home_repair_stops_btn = QPushButton("Repair stops")
         self.home_repair_stops_btn.setObjectName("repairStopsBtn")
         self.home_repair_stops_btn.setMinimumHeight(ui_px(26))
@@ -8896,9 +8968,15 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_advisor_lbl.setStyleSheet(f"font-size: {ui_px(11)}px;")
         adv_btn_row = QHBoxLayout()
         self.home_advisor_approve_btn = QPushButton("Approve top")
-        self.home_advisor_approve_btn.setToolTip("Execute the oldest pending proposal (live).")
+        self.home_advisor_approve_btn.setToolTip(
+            "Override queue — execute the oldest pending proposal now (live). "
+            "Not a second strategy; desk auto-pilot still decides when the queue is empty."
+        )
         self.home_advisor_approve_btn.clicked.connect(self._advisor_approve_top)
         self.home_advisor_reject_btn = QPushButton("Reject all")
+        self.home_advisor_reject_btn.setToolTip(
+            "Override queue — dismiss all pending proposals (manual override of the ask-before-apply queue)."
+        )
         self.home_advisor_reject_btn.clicked.connect(self._advisor_reject_all)
         adv_btn_row.addWidget(self.home_advisor_approve_btn)
         adv_btn_row.addWidget(self.home_advisor_reject_btn)
@@ -10868,44 +10946,53 @@ class MarketAdvisorGUI(QMainWindow):
         brokers_group.setLayout(brokers_outer)
         layout.addWidget(brokers_group)
 
-        # Cost basis — manual paste for pre-app bags when broker/journal can't seed
-        basis_group = QGroupBox("Cost basis")
-        basis_outer = QVBoxLayout()
-        basis_outer.setSpacing(ui_px(6))
-        basis_hint = QLabel(
-            "Pre-app bags need avg cost for TTP/ROI. Brokers are tried first "
-            "(RH cost_basis / Coinbase portfolio entry). If still unknown, paste "
-            "one line per bag from the broker app, then Apply."
-        )
-        basis_hint.setObjectName("settingsHint")
-        basis_hint.setWordWrap(True)
-        basis_hint.setStyleSheet(
-            f"color: {theme_colors(self.dark_mode)['muted']}; font-size: {ui_px(11)}px;"
-        )
-        basis_outer.addWidget(basis_hint)
-        self.cost_basis_paste = QTextEdit()
-        self.cost_basis_paste.setPlaceholderText(
-            "# examples\nCoinbase:ETH=2450.00\nRobinhood SHIB 0.000012\nCB FET 0.55"
-        )
-        self.cost_basis_paste.setMaximumHeight(ui_px(90))
-        self.cost_basis_paste.setToolTip(
-            "Format: Broker TICKER avg   or   Broker:TICKER=avg   (CB/RH aliases ok)"
-        )
-        basis_outer.addWidget(self.cost_basis_paste)
-        basis_btn_row = QHBoxLayout()
-        self.cost_basis_apply_btn = QPushButton("Apply pasted avg costs")
-        self.cost_basis_apply_btn.setToolTip(
-            "Merge into cost_basis_cache, persist, and unlock TTP for those tickers"
-        )
-        self.cost_basis_apply_btn.clicked.connect(self._apply_pasted_cost_basis)
-        basis_btn_row.addWidget(self.cost_basis_apply_btn)
-        basis_btn_row.addStretch(1)
-        basis_outer.addLayout(basis_btn_row)
-        basis_group.setLayout(basis_outer)
-        layout.addWidget(basis_group)
-
         self._build_broker_login_dialogs()
         self._build_discord_webhook_dialog()
+
+        # --- Desk identity (above Risk Posture) ---
+        desk_group = QGroupBox("Desk")
+        desk_outer = QVBoxLayout()
+        desk_outer.setSpacing(ui_px(6))
+        desk_intro = QLabel(
+            "What kind of desk this is — separate from Risk Posture (how hard it presses). "
+            "Swing = fee-aware multi-broker DNA. Intraday = equities R-ladder only "
+            "(never blends with Swing score soup)."
+        )
+        desk_intro.setObjectName("settingsHint")
+        desk_intro.setWordWrap(True)
+        desk_intro.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
+        desk_outer.addWidget(desk_intro)
+        desk_mode_row = QHBoxLayout()
+        desk_mode_row.addWidget(QLabel("Desk mode:"))
+        self.desk_mode_combo = QComboBox()
+        self.desk_mode_combo.addItem("Swing / Risk Desk (default)", "swing")
+        self.desk_mode_combo.addItem("Intraday (equities — hard-separated)", "intraday")
+        cur_mode = str(self.settings.get("desk_mode") or "swing").lower()
+        idx = self.desk_mode_combo.findData("intraday" if cur_mode == "intraday" else "swing")
+        self.desk_mode_combo.setCurrentIndex(max(0, idx))
+        self.desk_mode_combo.setToolTip(
+            "Swing: CRYPTO/CORE/PENNY + TTP. Intraday: equities-only R-ladder / session "
+            "flatten; crypto buy engines off. Needs ≥$2000 single-sleeve equity to arm buys."
+        )
+        self.desk_mode_combo.currentIndexChanged.connect(self._on_desk_mode_changed)
+        desk_mode_row.addWidget(self.desk_mode_combo)
+        desk_mode_row.addStretch()
+        desk_outer.addLayout(desk_mode_row)
+        self.desk_mode_tip_lbl = QLabel("")
+        self.desk_mode_tip_lbl.setObjectName("settingsHint")
+        self.desk_mode_tip_lbl.setWordWrap(True)
+        self.desk_mode_tip_lbl.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
+        desk_outer.addWidget(self.desk_mode_tip_lbl)
+        self.desk_mode_gate_lbl = QLabel("")
+        self.desk_mode_gate_lbl.setWordWrap(True)
+        self.desk_mode_gate_lbl.setStyleSheet(
+            f"color: #C62828; font-size: {ui_px(11)}px; font-weight: 600;"
+        )
+        self.desk_mode_gate_lbl.setVisible(False)
+        desk_outer.addWidget(self.desk_mode_gate_lbl)
+        desk_group.setLayout(desk_outer)
+        layout.addWidget(desk_group)
+        self._refresh_desk_mode_settings_tip()
 
         # Getting Started — reopen the first-run wizard anytime
         gs_row = QHBoxLayout()
@@ -10921,14 +11008,14 @@ class MarketAdvisorGUI(QMainWindow):
         gs_row.addStretch(1)
         layout.addLayout(gs_row)
 
-        # --- Main Settings: Risk Posture first; fine-tunes under Advanced ---
+        # --- Risk Posture (intensity); fine-tunes under Advanced ---
         from scoring import RISK_POSTURE_PROFILES, normalize_risk_posture, get_risk_posture_profile
 
         posture_group = QGroupBox("Risk Posture")
         posture_outer = QVBoxLayout()
         posture_outer.setSpacing(ui_px(6))
         posture_intro = QLabel(
-            "Pick how hard the auto-trader presses — concentration, cash buffer, "
+            "How hard the auto-trader presses — concentration, cash buffer, "
             "exits, scale-in, and opportunity-swap. Fine-tunes live under Advanced."
         )
         posture_intro.setObjectName("settingsHint")
@@ -10969,10 +11056,23 @@ class MarketAdvisorGUI(QMainWindow):
         self.risk_posture_hint.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
         posture_outer.addWidget(self.risk_posture_hint)
 
+        broker_posture_toggle = QHBoxLayout()
+        self.broker_posture_btn = QPushButton("Show per-broker…")
+        self.broker_posture_btn.setToolTip("Override Risk Posture per broker (blank = global Mode)")
+        self.broker_posture_btn.clicked.connect(self._toggle_broker_posture_settings)
+        broker_posture_toggle.addWidget(self.broker_posture_btn)
+        broker_posture_toggle.addStretch()
+        posture_outer.addLayout(broker_posture_toggle)
+
+        self.broker_posture_group = QWidget()
+        self.broker_posture_group.setVisible(False)
+        bp_inner = QVBoxLayout(self.broker_posture_group)
+        bp_inner.setContentsMargins(0, 0, 0, 0)
+        bp_inner.setSpacing(ui_px(4))
         broker_posture_lbl = QLabel("Per-broker override (blank = use global Mode above):")
         broker_posture_lbl.setObjectName("settingsHint")
         broker_posture_lbl.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
-        posture_outer.addWidget(broker_posture_lbl)
+        bp_inner.addWidget(broker_posture_lbl)
         self._broker_posture_combos = {}
         by_broker = self.settings.get("risk_posture_by_broker") or {}
         for bname in BROKER_NAMES:
@@ -10990,10 +11090,58 @@ class MarketAdvisorGUI(QMainWindow):
             row.addWidget(combo)
             row.addStretch()
             self._broker_posture_combos[bname] = combo
-            posture_outer.addLayout(row)
+            bp_inner.addLayout(row)
+        posture_outer.addWidget(self.broker_posture_group)
 
         posture_group.setLayout(posture_outer)
         layout.addWidget(posture_group)
+
+        # Cost basis — collapsed by default (rare fix)
+        basis_toggle = QHBoxLayout()
+        self.cost_basis_btn = QPushButton("Show cost basis paste…")
+        self.cost_basis_btn.setToolTip(
+            "Rare fix: paste avg costs when broker/journal cannot seed TTP/ROI"
+        )
+        self.cost_basis_btn.clicked.connect(self._toggle_cost_basis_settings)
+        basis_toggle.addWidget(self.cost_basis_btn)
+        basis_toggle.addStretch()
+        layout.addLayout(basis_toggle)
+
+        self.cost_basis_group = QGroupBox("Cost basis")
+        self.cost_basis_group.setVisible(False)
+        basis_outer = QVBoxLayout()
+        basis_outer.setSpacing(ui_px(6))
+        basis_hint = QLabel(
+            "Pre-app bags need avg cost for TTP/ROI. Brokers are tried first "
+            "(RH cost_basis / Coinbase portfolio entry). If still unknown, paste "
+            "one line per bag from the broker app, then Apply."
+        )
+        basis_hint.setObjectName("settingsHint")
+        basis_hint.setWordWrap(True)
+        basis_hint.setStyleSheet(
+            f"color: {theme_colors(self.dark_mode)['muted']}; font-size: {ui_px(11)}px;"
+        )
+        basis_outer.addWidget(basis_hint)
+        self.cost_basis_paste = QTextEdit()
+        self.cost_basis_paste.setPlaceholderText(
+            "# examples\nCoinbase:ETH=2450.00\nRobinhood SHIB 0.000012\nCB FET 0.55"
+        )
+        self.cost_basis_paste.setMaximumHeight(ui_px(90))
+        self.cost_basis_paste.setToolTip(
+            "Format: Broker TICKER avg   or   Broker:TICKER=avg   (CB/RH aliases ok)"
+        )
+        basis_outer.addWidget(self.cost_basis_paste)
+        basis_btn_row = QHBoxLayout()
+        self.cost_basis_apply_btn = QPushButton("Apply pasted avg costs")
+        self.cost_basis_apply_btn.setToolTip(
+            "Merge into cost_basis_cache, persist, and unlock TTP for those tickers"
+        )
+        self.cost_basis_apply_btn.clicked.connect(self._apply_pasted_cost_basis)
+        basis_btn_row.addWidget(self.cost_basis_apply_btn)
+        basis_btn_row.addStretch(1)
+        basis_outer.addLayout(basis_btn_row)
+        self.cost_basis_group.setLayout(basis_outer)
+        layout.addWidget(self.cost_basis_group)
 
         # Desk Advisor & remote API — collapsed by default
         adv_toggle_row = QHBoxLayout()
@@ -11879,23 +12027,6 @@ class MarketAdvisorGUI(QMainWindow):
         form_layout.addLayout(order_opts)
 
         eod_opts = QHBoxLayout()
-        desk_mode_row = QHBoxLayout()
-        desk_mode_row.addWidget(QLabel("Desk mode:"))
-        self.desk_mode_combo = QComboBox()
-        self.desk_mode_combo.addItem("Swing / Risk Desk (default)", "swing")
-        self.desk_mode_combo.addItem("Intraday (equities — hard-separated)", "intraday")
-        cur_mode = str(self.settings.get("desk_mode") or "swing").lower()
-        idx = self.desk_mode_combo.findData("intraday" if cur_mode == "intraday" else "swing")
-        self.desk_mode_combo.setCurrentIndex(max(0, idx))
-        self.desk_mode_combo.setToolTip(
-            "Swing: current fee-aware multi-broker DNA (CRYPTO/CORE/PENNY + TTP). "
-            "Intraday: equities-only R-ladder / session flatten — never blends with Swing "
-            "score soup in one cycle. Crypto buy engines off. Needs ≥$2000 sleeve to arm buys."
-        )
-        desk_mode_row.addWidget(self.desk_mode_combo)
-        desk_mode_row.addStretch()
-        form_layout.addLayout(desk_mode_row)
-
         self.et_flatten_close_chk = QCheckBox("Flatten E*TRADE equities before close")
         self.et_flatten_close_chk.setChecked(bool(self.settings.get("et_flatten_before_close", True)))
         self.et_flatten_close_chk.setToolTip(
@@ -14568,16 +14699,22 @@ class MarketAdvisorGUI(QMainWindow):
             if auto_pilot:
                 self.home_advisor_lbl.setText(
                     "Desk handling buys automatically — AI/local decides; "
-                    "hard rails (DD / halt / min ticket) still protect you."
+                    "hard rails (DD / halt / min ticket) still protect you. "
+                    "Approve/Reject stay for override when a proposal is pending."
                 )
             else:
                 self.home_advisor_lbl.setText(
-                    "No pending proposals — scanner will propose before live buys."
+                    "No pending proposals — scanner will propose before live buys. "
+                    "Approve/Reject are the override queue when items appear."
                 )
             return
         lines = []
         if auto_pilot:
-            lines.append("Desk auto-pilot on — approving/skipping for you when safe:")
+            lines.append(
+                "Override queue below — desk also auto-applies when safe:"
+            )
+        else:
+            lines.append("Override queue — approve or reject before live buys:")
         for p in pending:
             regime_tag = " ⚠ REGIME" if p.get("regime_caution") else ""
             base = (
@@ -23071,6 +23208,22 @@ class MarketAdvisorGUI(QMainWindow):
                         broker_id=bid,
                         settings=self.settings,
                     )
+                    # Prefer honest gate copy over "no BP" when cash exists but entries are blocked.
+                    try:
+                        ctx = ((getattr(self, "_last_trader_context", None) or {}).get(broker) or {})
+                        sess = str(
+                            (self.get_equity_session_info() or {}).get("label") or ""
+                        ).upper()
+                        if bool(lead.get("regime_caution")) or ctx.get("regime_blocks_entry"):
+                            cap["skip_reason"] = "regime blocked (on purpose)"
+                        elif sess in ("WEEKEND", "HOLIDAY", "CLOSED") and str(
+                            lead.get("engine") or ""
+                        ).upper() not in ("CRYPTO", "INTRADAY"):
+                            cap["skip_reason"] = f"weekend equities wait ({sess})"
+                        elif bp > 5 and str(cap.get("skip_reason") or "").startswith("no buying"):
+                            cap["skip_reason"] = "sizing gate — check stop / min ticket"
+                    except Exception:
+                        pass
                     self._last_capital_planner = cap
                     self.home_capital_lbl.setText(
                         _auto_cycle.format_capital_planner_label(cap, money_fn=format_currency)
@@ -24047,6 +24200,71 @@ class MarketAdvisorGUI(QMainWindow):
         if btn is not None:
             btn.setText("Hide Advanced" if show else "Show Advanced…")
 
+    def _toggle_cost_basis_settings(self):
+        group = getattr(self, "cost_basis_group", None)
+        btn = getattr(self, "cost_basis_btn", None)
+        if group is None:
+            return
+        show = not group.isVisible()
+        group.setVisible(show)
+        if btn is not None:
+            btn.setText("Hide cost basis" if show else "Show cost basis paste…")
+
+    def _toggle_broker_posture_settings(self):
+        group = getattr(self, "broker_posture_group", None)
+        btn = getattr(self, "broker_posture_btn", None)
+        if group is None:
+            return
+        show = not group.isVisible()
+        group.setVisible(show)
+        if btn is not None:
+            btn.setText("Hide per-broker" if show else "Show per-broker…")
+
+    def _on_desk_mode_changed(self, _index=None):
+        self._refresh_desk_mode_settings_tip()
+
+    def _refresh_desk_mode_settings_tip(self):
+        tip = getattr(self, "desk_mode_tip_lbl", None)
+        gate = getattr(self, "desk_mode_gate_lbl", None)
+        combo = getattr(self, "desk_mode_combo", None)
+        if tip is None or combo is None:
+            return
+        import desk_mode as dm
+        mode = combo.currentData() or "swing"
+        # Preview tip uses pending combo (not yet saved)
+        preview = dict(self.settings or {})
+        preview["desk_mode"] = mode
+        tip.setText(dm.mode_home_line(preview, equity=0.0).replace("Desk: ", ""))
+        if mode != "intraday":
+            if gate is not None:
+                gate.setVisible(False)
+            return
+        # Best single-sleeve equity for gate preview
+        best_eq = 0.0
+        best_name = ""
+        for bname in BROKER_NAMES:
+            if not self._broker_supports(bname, "supports_equities"):
+                continue
+            try:
+                eq = float(
+                    (self.get_effective_balances(bname, prefer_cache=True) or (0, 0, 0))[0]
+                    or 0
+                )
+            except Exception:
+                eq = 0.0
+            if eq > best_eq:
+                best_eq = eq
+                best_name = bname
+        ok, why = dm.intraday_can_arm_buys(
+            equity=best_eq, settings=preview, broker_name=best_name,
+        )
+        if gate is not None:
+            if ok:
+                gate.setVisible(False)
+            else:
+                gate.setText(why or "Intraday buys blocked — consolidate sleeve first.")
+                gate.setVisible(True)
+
     def _toggle_discord_settings(self):
         group = getattr(self, "discord_settings_group", None)
         btn = getattr(self, "discord_settings_btn", None)
@@ -24445,6 +24663,10 @@ class MarketAdvisorGUI(QMainWindow):
             self.settings["desk_mode"] = (
                 self.desk_mode_combo.currentData() or "swing"
             )
+            try:
+                self._refresh_desk_mode_settings_tip()
+            except Exception:
+                pass
         if hasattr(self, "et_hold_winners_chk"):
             self.settings["et_eod_flatten_mode"] = (
                 "smart" if self.et_hold_winners_chk.isChecked() else "all"

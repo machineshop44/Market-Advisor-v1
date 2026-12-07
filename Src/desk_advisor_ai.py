@@ -592,6 +592,18 @@ def local_analyze_proposal(proposal: dict, context: dict | None = None) -> dict:
     if regime_caution and not allow_regime:
         reasons_skip.append("Regime: SPY/BTC gate blocked (override off)")
 
+    desk_mode = str(ctx.get("desk_mode") or "swing").lower()
+    if desk_mode == "intraday":
+        reasons_ok.append("Desk mode: Intraday (equities R-ladder; Swing soup off)")
+        if ctx.get("intraday_buys_ok") is False:
+            reasons_skip.append(
+                str(ctx.get("intraday_gate") or "Intraday sleeve under min book")
+            )
+        if is_crypto_prop:
+            reasons_skip.append("Intraday Mode — crypto buys off (hard separation)")
+    else:
+        reasons_ok.append("Desk mode: Swing / Risk Desk")
+
     for blk in ctx.get("blockers") or []:
         code = str(blk.get("code") or "")
         msg = str(blk.get("message") or code)
@@ -760,6 +772,12 @@ def _proposal_prompt(
             "dd_paused": ctx.get("dd_paused"),
             "dd_reason": ctx.get("dd_reason"),
             "session": ctx.get("session"),
+            "equity_session_label": ctx.get("equity_session_label") or ctx.get("session"),
+            "desk_mode": ctx.get("desk_mode") or "swing",
+            "desk_mode_label": ctx.get("desk_mode_label"),
+            "intraday_buys_ok": ctx.get("intraday_buys_ok"),
+            "intraday_gate": ctx.get("intraday_gate"),
+            "desk_home_line": ctx.get("desk_home_line"),
             "open_positions": ctx.get("open_positions"),
             "max_affordable_share_price": ctx.get("max_affordable_share_price"),
             "small_book": ctx.get("small_book"),
@@ -773,6 +791,7 @@ def _proposal_prompt(
         "app_research_pack": research or {},
         "trader_note": (
             "Beginner auto-pilot desk. Small account. Explain simply. "
+            "Desk mode is identity (Swing vs Intraday) — never blend rules. "
             "Your verdict may auto-execute under hard rails (DD/halt/min ticket). "
             "Be conservative: prefer skip/wait when unsure. Never override DD or halt. "
             "Prefer fundable ticket sizes for the book. "
