@@ -2417,6 +2417,50 @@ def format_advisor_settings_summary(
     return f"Advisor: {a} · {brief}{cur} · Remote: {r}"
 
 
+def prefer_radar_skip_reason(
+    cap: dict | None,
+    *,
+    buying_power: float = 0.0,
+    equity: float = 0.0,
+    regime_caution: bool = False,
+    regime_blocks_entry: bool = False,
+    regime_crypto_blocker: bool = False,
+    engine: str = "",
+    session_label: str = "",
+    warm_bp_floor: float = 5.0,
+) -> dict:
+    """Rewrite capital-planner skip copy when cash is warm (A2 residual).
+
+    Prefers regime/weekend/sizing honesty over a lying \"no buying power\".
+    Mutates and returns the cap dict.
+    """
+    out = dict(cap or {})
+    try:
+        bp = float(buying_power or 0.0)
+        eq = float(equity or 0.0)
+    except (TypeError, ValueError):
+        bp, eq = 0.0, 0.0
+    warm_bp = bp > float(warm_bp_floor) or eq > float(warm_bp_floor)
+    if warm_bp and float(out.get("deployable") or 0) <= 0:
+        try:
+            out["deployable"] = round(max(bp, eq * 0.5), 2)
+        except Exception:
+            pass
+    eng = str(engine or "").upper()
+    sess = str(session_label or "").upper()
+    if regime_caution or regime_blocks_entry:
+        out["skip_reason"] = "regime blocked (on purpose)"
+    elif eng == "CRYPTO" and regime_crypto_blocker:
+        out["skip_reason"] = "regime blocked (on purpose)"
+    elif sess in ("WEEKEND", "HOLIDAY", "CLOSED") and eng not in ("CRYPTO", "INTRADAY"):
+        out["skip_reason"] = f"weekend equities wait ({sess})"
+    elif warm_bp and str(out.get("skip_reason") or "").lower().startswith("no buying"):
+        out["skip_reason"] = "sizing gate — check stop / min ticket"
+    elif warm_bp and not out.get("skip_reason") and float(out.get("aim") or 0) <= 0:
+        out["skip_reason"] = "regime or fee gate — not zero cash"
+    return out
+
+
 def format_capital_planner_label(snap: dict, *, money_fn=None) -> str:
     money_fn = money_fn or (lambda x: f"${float(x):.2f}")
     if not snap or not snap.get("ticker"):

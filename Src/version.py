@@ -14,12 +14,13 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.45.3"
+__version__ = "1.45.4"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Column sort on list tables; sleeve-underfill coach when ≥2 cleared names "
-    "leave free BP (log + Home chip; rails unchanged)."
+    "Keep Auto-Trader arm intent across install/restart; radar skip prefers "
+    "regime/sizing over fake no-BP when cash is warm; Advisor Override copy; "
+    "CRYPTO/scan stall unlock 300s."
 )
 
 

@@ -14122,12 +14122,16 @@ class MarketAdvisorGUI(QMainWindow):
         self._set_broker_arm_intent("E*TRADE", want)
 
     def _maybe_restore_broker_arm(self, broker_name, *, source=""):
-        """Re-arm a broker after reconnect when user had it armed before session death."""
+        """Re-arm a broker after reconnect / cold start when arm intent is still set.
+
+        Intent stays True while the user wants the desk armed so installer restarts
+        and soft reconnects can restore AT. Cleared only on intentional disarm.
+        """
         key = self._arm_intent_key(broker_name)
         if not key or not bool(self.settings.get(key, False)):
             return
         if self.auto_trade_enabled.get(broker_name):
-            self._set_broker_arm_intent(broker_name, False)
+            # Already armed — keep intent so the next cold start can restore.
             return
         broker = self.brokers.get(broker_name)
         if not broker or not getattr(broker, "is_connected", False):
@@ -14150,7 +14154,6 @@ class MarketAdvisorGUI(QMainWindow):
         self._enable_live_orders_on_arm(broker_name)
         armed = self._arm_broker_engines([broker_name], warn=False)
         if armed:
-            self._set_broker_arm_intent(broker_name, False)
             src = f" ({source})" if source else ""
             self.log_event(
                 f"[{broker_name}] Auto-Trader re-armed after reconnect{src} "
@@ -14872,13 +14875,14 @@ class MarketAdvisorGUI(QMainWindow):
             if auto_pilot:
                 self.home_advisor_lbl.setText(
                     "Desk handling buys automatically — AI/local decides; "
-                    "hard rails (DD / halt / min ticket) still protect you. "
-                    "Approve/Reject stay for override when a proposal is pending."
+                    "hard rails (DD / halt / min ticket) are final. "
+                    "Override Approve/Reject appear when a proposal is pending."
                 )
             else:
                 self.home_advisor_lbl.setText(
                     "No pending proposals — scanner will propose before live buys. "
-                    "Approve/Reject are the override queue when items appear."
+                    "Override Approve/Reject are the queue when items appear "
+                    "(hard rails still win)."
                 )
             return
         lines = []
@@ -16979,6 +16983,8 @@ class MarketAdvisorGUI(QMainWindow):
         was = list(was) if was is not None else [b for b, on in self.auto_trade_enabled.items() if on]
         for broker_name in list(self.auto_trade_enabled.keys()):
             self.auto_trade_enabled[broker_name] = False
+            # Intentional full OFF — do not auto-restore after install/reconnect.
+            self._set_broker_arm_intent(broker_name, False)
         self.task_queue.clear()
         self._cycle_broker = None
         self.is_processing_queue = False
@@ -17177,9 +17183,13 @@ class MarketAdvisorGUI(QMainWindow):
 
         # Stall watchdog: unlock queue if a cycle hangs too long — bump gen so
         # in-flight BackgroundTask results / cycle_finished are ignored.
+        # CRYPTO scan/score often exceeds 180s on thin networks — give it 5m.
         if self.is_processing_queue and self._queue_started_at:
             stalled_for = now - self._queue_started_at
-            if stalled_for >= 180 and not self._stall_alerted:
+            task_u = str(getattr(self, "_cycle_task", "") or "").upper()
+            phase_u = str(getattr(self, "_cycle_phase", "") or "").lower()
+            stall_limit = 300 if task_u == "CRYPTO" or phase_u.startswith("scan") else 180
+            if stalled_for >= stall_limit and not self._stall_alerted:
                 self._stall_alerted = True
                 where = " / ".join(
                     x for x in (
@@ -23402,6 +23412,24 @@ class MarketAdvisorGUI(QMainWindow):
                     snap = (getattr(self, "_last_balance_totals", {}) or {}).get(broker) or {}
                     eq = float(snap.get("p_val") or 0.0)
                     bp = float(snap.get("bp") or 0.0)
+                    ctx = ((getattr(self, "_last_trader_context", None) or {}).get(broker) or {})
+                    # Heal empty snap from trader_context / any warm card totals.
+                    if bp <= 0 and eq <= 0:
+                        try:
+                            bp = float(ctx.get("buying_power") or 0.0)
+                            eq = float(ctx.get("equity") or 0.0)
+                        except (TypeError, ValueError):
+                            pass
+                    if bp <= 0 and eq <= 0:
+                        for _b, _s in (getattr(self, "_last_balance_totals", {}) or {}).items():
+                            try:
+                                _bp = float((_s or {}).get("bp") or 0.0)
+                                _eq = float((_s or {}).get("p_val") or 0.0)
+                            except (TypeError, ValueError):
+                                continue
+                            if _bp > 5 or _eq > 5:
+                                bp, eq = _bp, _eq
+                                break
                     holdings = (
                         (getattr(self, "_heat_holdings_by_broker", {}) or {}).get(broker)
                         or (getattr(self, "_holdings_cache_by_broker", {}) or {}).get(broker)
@@ -23423,40 +23451,26 @@ class MarketAdvisorGUI(QMainWindow):
                         broker_id=bid,
                         settings=self.settings,
                     )
-                    # Prefer honest gate copy over "no BP" when cash exists but entries are blocked.
                     try:
-                        ctx = ((getattr(self, "_last_trader_context", None) or {}).get(broker) or {})
                         sess = str(
                             (self.get_equity_session_info() or {}).get("label") or ""
                         ).upper()
                         eng = str(lead.get("engine") or "").upper()
-                        warm_bp = bp > 5 or eq > 5
-                        # If snap used empty BP but cards show cash, heal for label.
-                        if float(cap.get("deployable") or 0) <= 0 and warm_bp:
-                            try:
-                                cap["deployable"] = round(max(bp, eq * 0.5), 2)
-                            except Exception:
-                                pass
-                        if bool(lead.get("regime_caution")) or ctx.get("regime_blocks_entry"):
-                            cap["skip_reason"] = "regime blocked (on purpose)"
-                        elif eng == "CRYPTO" and any(
+                        regime_crypto = any(
                             (b or {}).get("code") == "regime_crypto"
                             for b in (ctx.get("blockers") or [])
                             if isinstance(b, dict)
-                        ):
-                            cap["skip_reason"] = "regime blocked (on purpose)"
-                        elif sess in ("WEEKEND", "HOLIDAY", "CLOSED") and eng not in (
-                            "CRYPTO", "INTRADAY",
-                        ):
-                            cap["skip_reason"] = f"weekend equities wait ({sess})"
-                        elif warm_bp and str(cap.get("skip_reason") or "").lower().startswith(
-                            "no buying"
-                        ):
-                            cap["skip_reason"] = "sizing gate — check stop / min ticket"
-                        elif warm_bp and not cap.get("skip_reason") and float(
-                            cap.get("aim") or 0
-                        ) <= 0:
-                            cap["skip_reason"] = "regime or fee gate — not zero cash"
+                        )
+                        cap = _auto_cycle.prefer_radar_skip_reason(
+                            cap,
+                            buying_power=bp,
+                            equity=eq,
+                            regime_caution=bool(lead.get("regime_caution")),
+                            regime_blocks_entry=bool(ctx.get("regime_blocks_entry")),
+                            regime_crypto_blocker=regime_crypto,
+                            engine=eng,
+                            session_label=sess,
+                        )
                     except Exception:
                         pass
                     self._last_capital_planner = cap
