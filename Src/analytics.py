@@ -326,9 +326,26 @@ def format_engine_pnl_line(by_engine: dict | None, *, money_fmt=None, limit: int
 
 def classify_exit_reason(row: dict) -> str:
     """Bucket a SELL row's reason/status into a coarse exit type."""
-    blob = f"{row.get('reason') or ''} {row.get('status') or ''}".upper()
+    # Prefer explicit exit_class written by 1.44.3+ journal fills
+    explicit = str(row.get("exit_class") or "").strip().lower()
+    if explicit in (
+        "ttp", "hard_stop", "stale", "eod", "time", "scale_out", "rotate", "other",
+    ):
+        return "flatten" if explicit == "eod" else explicit
+    blob = f"{row.get('reason') or ''} {row.get('status') or ''} {row.get('exit_label') or ''}".upper()
     if str(row.get("engine") or "").upper() == "EXTERNAL" or "EXTERNAL" in blob:
         return "external"
+    try:
+        import auto_cycle as ac
+        cls, _ = ac.classify_portfolio_exit(
+            f"{row.get('reason') or ''} {row.get('status') or ''}"
+        )
+        if cls == "eod":
+            return "flatten"
+        if cls:
+            return cls
+    except Exception:
+        pass
     for token, name in (
         ("HARD STOP", "hard_stop"),
         ("SCALE-OUT", "scale_out"),

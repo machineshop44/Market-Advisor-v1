@@ -1509,14 +1509,62 @@ def build_monitor_locked_capital(
     return out
 
 
+def classify_portfolio_exit(action_or_reason) -> tuple[str, str]:
+    """
+    Map a PORTFOLIO sell action/reason to (exit_class, short_label).
+
+    Classes: ttp | hard_stop | stale | eod | time | scale_out | rotate | other
+    Clarity only — does not change when we sell.
+    """
+    s = str(action_or_reason or "").strip()
+    u = s.upper()
+    detail = s
+    if "SELL" in u and "(" in s and s.rstrip().endswith(")"):
+        detail = s[s.index("(") + 1:-1].strip()
+    du = detail.upper()
+    if "HARD STOP" in u or "HARD_STOP" in u:
+        return "hard_stop", detail or "Hard Stop"
+    if "INTRADAY 1R" in u or ("INTRADAY" in u and "SCALE-OUT" in u):
+        return "scale_out", detail or "Intraday 1R Scale-Out"
+    if "INTRADAY 2R" in u or ("INTRADAY" in u and "2R" in u):
+        return "ttp", detail or "Intraday 2R"  # planned target exit
+    if "SCALE-OUT" in u or "SELL_PARTIAL" in u or ("PARTIAL" in u and "TTP" in u):
+        return "scale_out", detail or "TTP Scale-Out"
+    if "TTP" in u or "TRAIL" in du:
+        return "ttp", detail or "TTP"
+    if "STALE" in u:
+        return "stale", detail or "Stale"
+    if "EOD" in u or "FLATTEN" in u:
+        return "eod", detail or "EOD Flatten"
+    if "ROTATE" in u:
+        return "rotate", detail or "Rotate"
+    if "TIME-GREEN" in u or "TIME-STOP" in u or "TIME " in du:
+        return "time", detail or "Time Exit"
+    if "SELL" in u:
+        return "other", detail or s[:80]
+    return "", ""
+
+
 def exit_reason_label(action) -> str:
-    """'SELL (Hard Stop: -4.10%)' → 'Hard Stop: -4.10%'; '' when not a sell action."""
-    s = str(action or "").strip()
-    if "SELL" not in s.upper():
+    """Human exit line with class tag, e.g. '[TTP] Peak: +2.1%, Exit: +1.4%'."""
+    cls, detail = classify_portfolio_exit(action)
+    if not cls and not detail:
         return ""
-    if "(" in s and s.rstrip().endswith(")"):
-        return s[s.index("(") + 1:-1].strip()[:120]
-    return s[:120]
+    tag = {
+        "ttp": "TTP",
+        "hard_stop": "Hard Stop",
+        "stale": "Stale",
+        "eod": "EOD",
+        "time": "Time",
+        "scale_out": "Scale-Out",
+        "rotate": "Rotate",
+        "other": "PORTFOLIO",
+    }.get(cls, "PORTFOLIO")
+    if detail and detail.upper() != tag.upper() and tag.upper() not in detail.upper():
+        return f"[{tag}] {detail}"[:140]
+    if detail:
+        return f"[{tag}] {detail}"[:140]
+    return f"[{tag}]"
 
 
 def portfolio_sells_from_scored(
@@ -1548,6 +1596,7 @@ def portfolio_sells_from_scored(
             sell_shares = min(sell_shares, shares_total)
         else:
             sell_shares = shares_total
+        exit_cls, _exit_detail = classify_portfolio_exit(action_s)
         sells.append({
             "broker": broker,
             "ticker": ticker,
@@ -1557,6 +1606,8 @@ def portfolio_sells_from_scored(
             "type": a.get("type") or asset_type or "",
             "sell_all": not partial,
             "action": action_s,
+            "exit_class": exit_cls or "other",
+            "exit_label": exit_reason_label(action_s),
         })
     return sells
 

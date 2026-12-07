@@ -14,14 +14,14 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.44.2"
+__version__ = "1.45.0"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Crypto missing-price cool-down is a 30m TTL (equities stay session-day). "
-    "Shadow fill saves only when dirty. RH EXTENDED/OVERNIGHT quote checks fail "
-    "closed. Holiday evening opens OVERNIGHT at 20:00 into a session day. Event "
-    "calendar loads from JSON; robin_stocks TypeError guarded on 24h limits."
+    "Desk modes: Swing/Risk Desk (default) vs opt-in Intraday (equities R-ladder, "
+    "hard-separated — no CRYPTO/CORE/PENNY blend). PORTFOLIO exits labeled "
+    "[TTP]/Hard Stop]/Stale]/EOD]. Regime chip says blocked on purpose. "
+    "Intraday buys need ≥$2000 sleeve. Fee bars unchanged."
 )
 
 

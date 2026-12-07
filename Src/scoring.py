@@ -4815,6 +4815,30 @@ def evaluate_holding(ticker, avg_cost, broker_id="ROBINHOOD", asset_type="", liv
         save_state(force=True)
         return f"SELL (Hard Stop: {roi*100:.2f}%)"
 
+    # Intraday Mode: R-ladder replaces Swing TTP/time banks (hard stop already applied).
+    # Fee bars / hard_stop distance unchanged — 1R = |hard_stop|.
+    try:
+        from desk_mode import is_intraday as _desk_is_intraday
+        _intraday_exit = bool(settings) and _desk_is_intraday(settings) and not is_crypto_hold
+    except Exception:
+        _intraday_exit = False
+    if _intraday_exit and not unknown_basis:
+        one_r = abs(float(fees.get("hard_stop") or 0.04))
+        if one_r < 1e-6:
+            one_r = 0.04
+        r_mult = float(roi) / one_r
+        mem = _portfolio_memory[broker_id][ticker]
+        if r_mult >= 2.0:
+            save_state(force=True)
+            return f"SELL (Intraday 2R: +{roi*100:.2f}% / {r_mult:.1f}R)"
+        if r_mult >= 1.0 and not bool(mem.get("ttp_partial_done") or mem.get("intraday_1r_done")):
+            return (
+                f"SELL_PARTIAL (Intraday 1R Scale-Out 33% — "
+                f"{r_mult:.1f}R, +{roi*100:.2f}%)"
+            )
+        save_state()
+        return f"HOLD (Intraday {r_mult:.1f}R · Peak: +{((highest - avg_cost) / avg_cost)*100:.2f}%)"
+
     if unknown_basis:
         # Stale red management only — no TTP / time-green without a real basis
         stale_min = float(fees.get("stale_minutes", 120) or 120)

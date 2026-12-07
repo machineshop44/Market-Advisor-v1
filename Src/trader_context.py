@@ -295,11 +295,19 @@ def format_regime_chip(ctx: dict | None) -> tuple[str, str, str]:
             parts.append("BTC …")
     elif ctx.get("broker") == "Coinbase" or cr_ok is not None:
         parts.append("BTC turbulence only")
-    label = "Regime: " + " · ".join(parts)
-    tip = " · ".join(tips) if tips else label
     if blocked:
-        tip += " · Enable allow_buys_when_regime_blocked in Settings to bypass"
-    color = "#C62828" if blocked else ("#2E7D32" if parts else "#555")
+        label = "Regime BLOCKED (on purpose): " + " · ".join(parts)
+        tip = " · ".join(tips) if tips else label
+        tip += (
+            " · Not a hang — desks skip new buys until SPY/BTC regime clears. "
+            "Sells/PORTFOLIO still run. "
+            "Settings allow_buys_when_regime_blocked can bypass (not recommended)."
+        )
+        color = "#C62828"
+    else:
+        label = "Regime: " + " · ".join(parts)
+        tip = " · ".join(tips) if tips else label
+        color = "#2E7D32" if parts else "#555"
     return label, tip, color
 
 

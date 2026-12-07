@@ -260,6 +260,11 @@ def load_settings():
         "et_eod_flatten_mode": "smart",
         "et_overnight_hold_min_roi_pct": 0.5,
         "et_overnight_intent_max_loss_pct": 1.0,
+        # Desk identity: swing (default) | intraday (equities R-ladder; hard-separated)
+        "desk_mode": "swing",
+        "intraday_min_equity": 2000.0,
+        "intraday_rh_flatten_before_close": True,
+        "intraday_allow_rh_overnight": False,
         "equity_open_no_entry_min": 15,
         "crypto_weekend_edge_mult": 1.5,
         "crypto_edge_per_pt": 0.0004,
@@ -3048,6 +3053,16 @@ class MarketAdvisorGUI(QMainWindow):
             entry["engine"] = eng
         if jk.get("reason") and not entry.get("reason"):
             entry["reason"] = jk["reason"]
+        if str(side).upper() == "SELL":
+            try:
+                import auto_cycle as _ac_exit
+                blob = str(reason or entry.get("reason") or status or "")
+                cls, _det = _ac_exit.classify_portfolio_exit(blob)
+                if cls:
+                    entry["exit_class"] = cls
+                    entry["exit_label"] = _ac_exit.exit_reason_label(blob)
+            except Exception:
+                pass
         try:
             journal.log_trade(entry)
         except Exception as e:
@@ -4479,7 +4494,7 @@ class MarketAdvisorGUI(QMainWindow):
         if not self.task_queue:
             return
         import desk_orchestration as do
-        buy_tasks = {"CRYPTO", "PENNY", "CORE"}
+        buy_tasks = {"CRYPTO", "PENNY", "CORE", "INTRADAY"}
         focus = self._desk_focus_broker()
 
         def sort_key(item):
@@ -6232,7 +6247,7 @@ class MarketAdvisorGUI(QMainWindow):
             if ctx.get("auto_ready"):
                 flag = "can buy"
             elif ctx.get("regime_blocks_entry") and ctx.get("can_place_new_buy"):
-                flag = "regime wait"
+                flag = "blocked on purpose"
             elif any(b.get("code") == "fully_deployed" for b in (ctx.get("blockers") or [])):
                 flag = "deployed"
             elif ctx.get("can_place_new_buy"):
@@ -6247,7 +6262,10 @@ class MarketAdvisorGUI(QMainWindow):
             if blockers:
                 code = blockers[0].get("code") or ""
                 if code in ("regime_equity", "regime_crypto"):
-                    tail = f" — {blockers[0].get('message', '')[:40]} (Advisor can override)"
+                    tail = (
+                        f" — blocked on purpose: "
+                        f"{blockers[0].get('message', '')[:36]}"
+                    )
                 elif code == "fully_deployed":
                     tail = " — fully deployed (exits/deposit)"
                 else:
@@ -6291,6 +6309,22 @@ class MarketAdvisorGUI(QMainWindow):
                 f"font-size: {ui_px(11)}px; font-weight: 600; color: {color}; "
                 f"padding: {ui_px(2)}px {ui_px(8)}px;"
             )
+            # Desk mode identity line (Swing default vs Intraday opt-in)
+            try:
+                import desk_mode as _dm_home
+                eq = 0.0
+                if focus:
+                    try:
+                        eq = float(
+                            (self.get_effective_balances(focus, prefer_cache=True) or (0, 0, 0))[0]
+                            or 0
+                        )
+                    except Exception:
+                        eq = float(ctx.get("equity") or 0)
+                mode_line = _dm_home.mode_home_line(self.settings, equity=eq)
+                self._set_home_coach_line(mode_line)
+            except Exception:
+                pass
         except Exception:
             self.home_regime_chip.setText("Regime: —")
 
@@ -7742,9 +7776,23 @@ class MarketAdvisorGUI(QMainWindow):
                 import desk_orchestration as do
                 focus = self._desk_focus_broker()
                 focus_on = do.focus_mode(self.settings) != "off"
-                tasks = do.session_boundary_tasks(
-                    kind, broker, focus_broker=focus, focus_mode_on=focus_on,
-                )
+                try:
+                    import desk_mode as _dm_b
+                    if _dm_b.is_intraday(self.settings):
+                        buy = _dm_b.session_boundary_buy_tasks(
+                            kind, settings=self.settings,
+                            focus_broker=focus, focus_mode_on=focus_on,
+                            broker_name=broker,
+                        )
+                        tasks = ("PORTFOLIO",) + buy
+                    else:
+                        tasks = do.session_boundary_tasks(
+                            kind, broker, focus_broker=focus, focus_mode_on=focus_on,
+                        )
+                except Exception:
+                    tasks = do.session_boundary_tasks(
+                        kind, broker, focus_broker=focus, focus_mode_on=focus_on,
+                    )
             for task_name in tasks:
                 item = (broker, task_name)
                 if item in self.task_queue:
@@ -11831,6 +11879,23 @@ class MarketAdvisorGUI(QMainWindow):
         form_layout.addLayout(order_opts)
 
         eod_opts = QHBoxLayout()
+        desk_mode_row = QHBoxLayout()
+        desk_mode_row.addWidget(QLabel("Desk mode:"))
+        self.desk_mode_combo = QComboBox()
+        self.desk_mode_combo.addItem("Swing / Risk Desk (default)", "swing")
+        self.desk_mode_combo.addItem("Intraday (equities — hard-separated)", "intraday")
+        cur_mode = str(self.settings.get("desk_mode") or "swing").lower()
+        idx = self.desk_mode_combo.findData("intraday" if cur_mode == "intraday" else "swing")
+        self.desk_mode_combo.setCurrentIndex(max(0, idx))
+        self.desk_mode_combo.setToolTip(
+            "Swing: current fee-aware multi-broker DNA (CRYPTO/CORE/PENNY + TTP). "
+            "Intraday: equities-only R-ladder / session flatten — never blends with Swing "
+            "score soup in one cycle. Crypto buy engines off. Needs ≥$2000 sleeve to arm buys."
+        )
+        desk_mode_row.addWidget(self.desk_mode_combo)
+        desk_mode_row.addStretch()
+        form_layout.addLayout(desk_mode_row)
+
         self.et_flatten_close_chk = QCheckBox("Flatten E*TRADE equities before close")
         self.et_flatten_close_chk.setChecked(bool(self.settings.get("et_flatten_before_close", True)))
         self.et_flatten_close_chk.setToolTip(
@@ -16857,8 +16922,19 @@ class MarketAdvisorGUI(QMainWindow):
                 ):
                     continue
 
-            if now - self.last_crypto_time[broker_name] >= self._interval_with_focus(
-                broker_name, "interval_crypto", 45
+            # Desk mode hard separation: Intraday turns off CRYPTO buy engine.
+            _dm_q = None
+            try:
+                import desk_mode as _dm_q
+                _intraday_desk = _dm_q.is_intraday(self.settings)
+            except Exception:
+                _intraday_desk = False
+                _dm_q = None
+            if (
+                not _intraday_desk
+                and now - self.last_crypto_time[broker_name] >= self._interval_with_focus(
+                    broker_name, "interval_crypto", 45
+                )
             ):
                 rest, rest_why = self._buy_engines_should_rest(broker_name, engine="CRYPTO")
                 if rest:
@@ -16875,6 +16951,8 @@ class MarketAdvisorGUI(QMainWindow):
                 else:
                     self.last_crypto_time[broker_name] = now
                 # Interval stamp for enqueued CRYPTO happens in process_queue
+            elif _intraday_desk:
+                self.last_crypto_time[broker_name] = now
 
             # Portfolio / sell checks: all armed brokers, 24/7 (faster when buys rest)
             port_iv = self._portfolio_interval_sec(broker_name)
@@ -16905,9 +16983,54 @@ class MarketAdvisorGUI(QMainWindow):
                         cooldown_sec=1800,
                     )
                     # Stamp so we do not re-check every 1s director tick after hours
-                    if broker_name == "E*TRADE":
-                        self.last_penny_time[broker_name] = now
-                        self.last_core_time[broker_name] = now
+                    self.last_penny_time[broker_name] = now
+                    self.last_core_time[broker_name] = now
+                elif _intraday_desk:
+                    # Hard separation: one INTRADAY engine — never CORE/PENNY soup.
+                    need_intra = (
+                        now - self.last_penny_time[broker_name]
+                        >= self._interval_with_focus(broker_name, "interval_penny", 60)
+                    )
+                    if need_intra:
+                        try:
+                            eq = float(
+                                (self.get_effective_balances(broker_name) or (0, 0, 0))[0]
+                                or 0
+                            )
+                        except Exception:
+                            eq = 0.0
+                        ok_arm, why_arm = (True, "")
+                        try:
+                            if _dm_q is not None:
+                                ok_arm, why_arm = _dm_q.intraday_can_arm_buys(
+                                    equity=eq, settings=self.settings, broker_name=broker_name,
+                                )
+                        except Exception:
+                            pass
+                        if not ok_arm:
+                            self._throttled_log(
+                                f"{broker_name}:intraday_min_book",
+                                f"[{broker_name}] {why_arm}",
+                                cooldown_sec=1800,
+                            )
+                            self.last_penny_time[broker_name] = now
+                            self.last_core_time[broker_name] = now
+                        else:
+                            rest, rest_why = self._buy_engines_should_rest(
+                                broker_name, engine="INTRADAY",
+                            )
+                            if rest:
+                                self._throttled_log(
+                                    f"{broker_name}:buy_engines_idle",
+                                    f"[{broker_name}] {rest_why}",
+                                    cooldown_sec=780,
+                                )
+                                self.last_penny_time[broker_name] = now
+                                self.last_core_time[broker_name] = now
+                            else:
+                                task = (broker_name, "INTRADAY")
+                                if task not in self.task_queue:
+                                    self.task_queue.append(task)
                 elif broker_name == "E*TRADE":
                     et_ok, et_why = _auto_cycle.etrade_equity_session_ok(
                         self.get_equity_session_info(),
@@ -17330,7 +17453,25 @@ class MarketAdvisorGUI(QMainWindow):
             self.log_event(f"[AUTO] Starting {task} cycle on {broker_name}")
 
         # Sandbox/no-BP: skip buy engines already in queue; PORTFOLIO still runs
-        if task in ("CRYPTO", "PENNY", "CORE"):
+        if task in ("CRYPTO", "PENNY", "CORE", "INTRADAY"):
+            # Never run Swing buy engines while Intraday is armed (and vice versa).
+            try:
+                import desk_mode as _dm_run
+                if _dm_run.is_intraday(self.settings) and task in ("CRYPTO", "PENNY", "CORE"):
+                    self.log_event(
+                        f"[AUTO] Skipping {task} on {broker_name} — Intraday Mode "
+                        f"(Swing engines off)"
+                    )
+                    self.cycle_finished()
+                    return
+                if _dm_run.is_swing(self.settings) and task == "INTRADAY":
+                    self.log_event(
+                        f"[AUTO] Skipping INTRADAY on {broker_name} — Swing Mode"
+                    )
+                    self.cycle_finished()
+                    return
+            except Exception:
+                pass
             idle_why = self._buy_engines_idle_reason(broker_name)
             if idle_why:
                 logged = self._throttled_log(
@@ -17344,13 +17485,15 @@ class MarketAdvisorGUI(QMainWindow):
                 now_ts = time.time()
                 if task == "CRYPTO":
                     self.last_crypto_time[broker_name] = now_ts
-                elif task == "PENNY":
+                elif task in ("PENNY", "INTRADAY"):
                     self.last_penny_time[broker_name] = now_ts
+                    if task == "INTRADAY":
+                        self.last_core_time[broker_name] = now_ts
                 elif task == "CORE":
                     self.last_core_time[broker_name] = now_ts
                 self.cycle_finished()
                 return
-            if broker_name == "E*TRADE" and task in ("PENNY", "CORE"):
+            if broker_name == "E*TRADE" and task in ("PENNY", "CORE", "INTRADAY"):
                 et_ok, et_why = _auto_cycle.etrade_equity_session_ok(
                     self.get_equity_session_info(),
                     broker=self.brokers.get("E*TRADE"),
@@ -17358,12 +17501,32 @@ class MarketAdvisorGUI(QMainWindow):
                 if not et_ok:
                     self.log_event(f"[AUTO] Skipping {task} on {broker_name} — {et_why}")
                     now_ts = time.time()
-                    if task == "PENNY":
+                    if task in ("PENNY", "INTRADAY"):
                         self.last_penny_time[broker_name] = now_ts
+                        if task == "INTRADAY":
+                            self.last_core_time[broker_name] = now_ts
                     else:
                         self.last_core_time[broker_name] = now_ts
                     self.cycle_finished()
                     return
+            if task == "INTRADAY":
+                try:
+                    import desk_mode as _dm_arm
+                    eq = float(
+                        (self.get_effective_balances(broker_name) or (0, 0, 0))[0] or 0
+                    )
+                    ok_arm, why_arm = _dm_arm.intraday_can_arm_buys(
+                        equity=eq, settings=self.settings, broker_name=broker_name,
+                    )
+                    if not ok_arm:
+                        self.log_event(f"[AUTO] Skipping INTRADAY on {broker_name} — {why_arm}")
+                        now_ts = time.time()
+                        self.last_penny_time[broker_name] = now_ts
+                        self.last_core_time[broker_name] = now_ts
+                        self.cycle_finished()
+                        return
+                except Exception:
+                    pass
 
         # Stamp intervals when the cycle actually starts (not when enqueued / skipped).
         now_ts = time.time()
@@ -17371,8 +17534,10 @@ class MarketAdvisorGUI(QMainWindow):
             self.last_crypto_time[broker_name] = now_ts
         elif task == "PORTFOLIO":
             self.last_port_time[broker_name] = now_ts
-        elif task == "PENNY":
+        elif task in ("PENNY", "INTRADAY"):
             self.last_penny_time[broker_name] = now_ts
+            if task == "INTRADAY":
+                self.last_core_time[broker_name] = now_ts
         elif task == "CORE":
             self.last_core_time[broker_name] = now_ts
 
@@ -17394,6 +17559,12 @@ class MarketAdvisorGUI(QMainWindow):
                 self.cycle_finished()
                 return
             self.run_core_cycle()
+        elif task == "INTRADAY":
+            if not self._broker_supports(broker_name, "supports_equities"):
+                self.log_event(f"[AUTO] Skipping INTRADAY on {broker_name} (no equities)")
+                self.cycle_finished()
+                return
+            self.run_intraday_cycle()
         elif task == "PORTFOLIO":
             self.run_portfolio_cycle()
         else:
@@ -19005,6 +19176,23 @@ class MarketAdvisorGUI(QMainWindow):
 
         flatten_rows = []
         flatten_rows.extend(self._eod_stuck_rh_equity_rows())
+        # Intraday Mode: flat RH equities before close (unless overnight hold opted in).
+        try:
+            import desk_mode as _dm_eod
+            if (
+                _dm_eod.is_intraday(self.settings)
+                and bool(self.settings.get("intraday_rh_flatten_before_close", True))
+                and not bool(self.settings.get("intraday_allow_rh_overnight", False))
+            ):
+                extra_rh = self._intraday_rh_flatten_rows()
+                seen = {(r.get("broker"), str(r.get("ticker") or "").upper()) for r in flatten_rows}
+                for r in extra_rh:
+                    key = (r.get("broker"), str(r.get("ticker") or "").upper())
+                    if key not in seen:
+                        flatten_rows.append(r)
+                        seen.add(key)
+        except Exception as e:
+            self.log_event(f"[EOD] Intraday RH flatten plan error: {e}")
 
         et = self.brokers.get("E*TRADE")
         et_armed = bool(self.auto_trade_enabled.get("E*TRADE"))
@@ -19202,6 +19390,69 @@ class MarketAdvisorGUI(QMainWindow):
                 "sell_all": True,
                 "action": "EOD FLATTEN (stuck)",
                 "reason": "EOD stuck equity",
+            })
+        return rows
+
+    def _intraday_rh_flatten_rows(self):
+        """Intraday Mode: flatten all RH equity names before the bell (not crypto)."""
+        rows = []
+        if not bool(self.auto_trade_enabled.get("Robinhood")):
+            return rows
+        rh = self.brokers.get("Robinhood")
+        if not rh or not (self.paper_mode or getattr(rh, "is_connected", False)):
+            return rows
+        holdings = []
+        try:
+            if self.paper_mode:
+                book = self.sandbox_holdings.get("Robinhood") or {}
+                for t, pos in book.items():
+                    holdings.append({
+                        "ticker": t,
+                        "shares": float((pos or {}).get("shares") or 0),
+                        "type": (pos or {}).get("type") or "stock",
+                        "price": float((pos or {}).get("cost") or 0),
+                    })
+            else:
+                holdings = list(rh.get_current_holdings() or [])
+        except Exception:
+            return rows
+        for h in holdings:
+            if not isinstance(h, dict):
+                continue
+            ticker = str(h.get("ticker") or "").replace("-USD", "").upper()
+            if not ticker:
+                continue
+            asset_type = str(h.get("type") or "")
+            if "crypto" in asset_type.lower() or ticker in KNOWN_CRYPTOS:
+                continue
+            try:
+                from scoring import is_income_hold
+                if is_income_hold(ticker, self.settings):
+                    continue
+            except Exception:
+                pass
+            try:
+                shares = float(h.get("shares") or 0)
+            except (TypeError, ValueError):
+                shares = 0.0
+            if shares <= 0:
+                continue
+            try:
+                price = float(h.get("price") or h.get("last") or h.get("cost") or 0)
+            except (TypeError, ValueError):
+                price = 0.0
+            rows.append({
+                "broker": "Robinhood",
+                "ticker": ticker,
+                "shares": shares,
+                "price": price,
+                "avg_cost": float(h.get("cost") or h.get("avg_cost") or 0),
+                "type": asset_type or "stock",
+                "sell_all": True,
+                "action": "EOD FLATTEN (Intraday)",
+                "reason": "Intraday session flatten",
+                "exit_class": "eod",
+                "exit_label": "[EOD] Intraday session flatten",
             })
         return rows
 
@@ -21889,6 +22140,9 @@ class MarketAdvisorGUI(QMainWindow):
                     "avg_cost": avg_cost,
                     "shares": shares,
                     "action": item.get("action") or "",
+                    "exit_class": item.get("exit_class") or "",
+                    "exit_label": item.get("exit_label")
+                    or _auto_cycle.exit_reason_label(item.get("action") or ""),
                 })
         finally:
             self._cycle_broker = prior
@@ -21921,10 +22175,15 @@ class MarketAdvisorGUI(QMainWindow):
                     self._recent_full_exit[
                         (str(broker), str(ticker or "").upper().replace("-USD", ""))
                     ] = time.time()
-            why_exit = _auto_cycle.exit_reason_label(fill.get("action"))
+            why_exit = (
+                fill.get("exit_label")
+                or _auto_cycle.exit_reason_label(fill.get("action") or fill.get("reason"))
+            )
+            exit_cls = fill.get("exit_class") or ""
             self.log_event(
                 f"[{broker}] Execution [{ticker}]: {status}"
                 + (f" — exit: {why_exit}" if why_exit else "")
+                + (f" [{exit_cls}]" if exit_cls and exit_cls not in str(why_exit) else "")
             )
             if not fill.get("skipped"):
                 roi = None
@@ -22863,6 +23122,67 @@ class MarketAdvisorGUI(QMainWindow):
             self._penny_on_scored,
             self._bg_scan_penny,
         )
+
+    def run_intraday_cycle(self):
+        """Equities-only Intraday Mode — hard-separated from CRYPTO/CORE/PENNY soup."""
+        broker = self.cycle_broker_name
+        if self._is_broker_auto_trading(broker):
+            self._set_engine_banner(
+                f"🤖 📈 [{broker}] INTRADAY — in-play scan + score...", "#1565C0"
+            )
+        self.set_working_state(True, "Intraday scan+score...")
+        self.run_cycle_thread(
+            self._bg_scan_and_score,
+            self._intraday_on_scored,
+            self._bg_scan_penny,
+        )
+
+    def _intraday_on_scored(self, payload):
+        opps, results, buy_candidates, dropped = self._unpack_scan_payload(payload)
+        # Prefer penny table for display when present; else core.
+        table = getattr(self, "penny_table", None) or getattr(self, "core_table", None)
+        if table is not None:
+            self._apply_scored_opportunities(table, opps, results)
+        # Intraday filter: require relative volume / stretch — not bare score soup.
+        filtered = []
+        for c in buy_candidates or []:
+            if not isinstance(c, dict):
+                continue
+            tick = c.get("ticker") or c.get("symbol") or ""
+            try:
+                from scoring import entry_quality_features
+                q = entry_quality_features(tick, is_crypto=False) or {}
+                rvol = float(q.get("rvol") or 0)
+                stretch = abs(float(q.get("vwap_stretch_pct") or 0))
+            except Exception:
+                rvol, stretch = 0.0, 0.0
+            if rvol < 1.2 and stretch < 0.5:
+                dropped = list(dropped or []) + [f"{tick} (not in-play rvol/vwap)"]
+                continue
+            filtered.append(c)
+        buy_candidates = filtered
+        if buy_candidates:
+            affordable, unaff = self._affordable_scan_buy_candidates(buy_candidates)
+            if unaff:
+                dropped = list(dropped or []) + list(unaff)
+            buy_candidates = affordable
+        self._log_scan_buy_outcome("INTRADAY", results, buy_candidates, dropped)
+        if buy_candidates and self._is_broker_auto_trading():
+            _rn = _auto_cycle.format_ranked_buys_note(
+                self.cycle_broker_name, buy_candidates,
+            )
+            self._throttled_log(
+                f"rank:{re.sub(r'[0-9.]+', '#', _rn)}", _rn, cooldown_sec=900,
+            )
+            self._try_execute_scan_buys(
+                table or self.penny_table, buy_candidates,
+                engine_label="INTRADAY",
+                banner_text=f"🤖 💰 [{self.cycle_broker_name}] INTRADAY — executing...",
+                banner_color="#1565C0",
+            )
+        else:
+            self.set_working_state(False)
+            self.cycle_finished()
 
     def _penny_on_scored(self, payload):
         opps, results, buy_candidates, dropped = self._unpack_scan_payload(payload)
@@ -24121,6 +24441,10 @@ class MarketAdvisorGUI(QMainWindow):
             self.settings["attach_protective_stops"] = bool(self.attach_stops_chk.isChecked())
         if hasattr(self, "et_flatten_close_chk"):
             self.settings["et_flatten_before_close"] = bool(self.et_flatten_close_chk.isChecked())
+        if hasattr(self, "desk_mode_combo"):
+            self.settings["desk_mode"] = (
+                self.desk_mode_combo.currentData() or "swing"
+            )
         if hasattr(self, "et_hold_winners_chk"):
             self.settings["et_eod_flatten_mode"] = (
                 "smart" if self.et_hold_winners_chk.isChecked() else "all"
