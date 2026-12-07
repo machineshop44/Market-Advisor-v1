@@ -813,14 +813,99 @@ def theme_colors(dark_mode):
     }
 
 
+# Sort key / parallel-row index — keep clear of ticker type (UserRole) / broker (UserRole+1).
+_SORT_KEY_ROLE = Qt.UserRole + 50
+_ROW_REF_ROLE = Qt.UserRole + 51
+
+
+def _parse_sort_number(text):
+    """Best-effort number from currency / pct / age cells for column sorting."""
+    s = str(text or "").strip()
+    if not s or s in ("—", "-", "?", "Pending...", "N/A", "n/a", "cost ?"):
+        return None
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg = True
+        s = s[1:-1].strip()
+    s = s.replace("$", "").replace(",", "").replace("%", "").replace("+", "").strip()
+    m_age = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*([mh])$", s, re.I)
+    if m_age:
+        v = float(m_age.group(1))
+        if m_age.group(2).lower() == "h":
+            v *= 60.0
+        return -v if neg else v
+    m = re.match(r"^([+-]?\d+(?:\.\d+)?)", s)
+    if not m:
+        return None
+    try:
+        v = float(m.group(1))
+    except ValueError:
+        return None
+    return -v if neg else v
+
+
+class SortableTableItem(QTableWidgetItem):
+    """QTableWidgetItem that sorts by explicit key, then parsed number, then text."""
+
+    def __lt__(self, other):
+        if not isinstance(other, QTableWidgetItem):
+            return NotImplemented
+        a = self.data(_SORT_KEY_ROLE)
+        b = other.data(_SORT_KEY_ROLE)
+        if a is not None and b is not None:
+            try:
+                return a < b
+            except TypeError:
+                pass
+        ta, tb = self.text() or "", other.text() or ""
+        na, nb = _parse_sort_number(ta), _parse_sort_number(tb)
+        if na is not None and nb is not None:
+            return na < nb
+        return ta.casefold() < tb.casefold()
+
+
+def table_item(text="", *, sort_key=None):
+    """Cell factory for sortable lists (auto-parses currency-like text when no key)."""
+    item = SortableTableItem("" if text is None else str(text))
+    if sort_key is not None:
+        item.setData(_SORT_KEY_ROLE, sort_key)
+    else:
+        parsed = _parse_sort_number(text)
+        if parsed is not None:
+            item.setData(_SORT_KEY_ROLE, parsed)
+    return item
+
+
+def table_begin_fill(table):
+    """Pause sorting while rows are rebuilt (avoids mid-fill reshuffles)."""
+    if table is None:
+        return False
+    was = bool(table.isSortingEnabled())
+    table.setSortingEnabled(False)
+    table.setProperty("_ma_sort_was_on", was)
+    return was
+
+
+def table_end_fill(table):
+    if table is None:
+        return
+    was = table.property("_ma_sort_was_on")
+    if was is None or bool(was):
+        table.setSortingEnabled(True)
+
+
 def polish_table(table):
-    """Taller rows, quieter chrome — call once when creating each table."""
+    """Taller rows, quieter chrome, clickable column sort — call once per table."""
     if table is None:
         return
     table.setAlternatingRowColors(True)
     table.setShowGrid(False)
     table.verticalHeader().setVisible(False)
     table.verticalHeader().setDefaultSectionSize(ui_px(UI_ROW_HEIGHT))
+    table.setSortingEnabled(True)
+    hdr = table.horizontalHeader()
+    hdr.setSectionsClickable(True)
+    hdr.setSortIndicatorShown(True)
 
 
 class BrokerArmDialog(QDialog):
@@ -6283,43 +6368,61 @@ class MarketAdvisorGUI(QMainWindow):
                     f"font-size: {ui_px(11)}px; font-weight: 600; color: #2E7D32; "
                     f"padding: {ui_px(2)}px {ui_px(8)}px;"
                 )
-        if idle is None:
-            return
-        reason = ""
-        for name, ctx in (ctx_map or {}).items():
-            if not isinstance(ctx, dict):
-                continue
-            if ctx.get("regime_blocks_entry"):
-                reason = f"regime blocked ({name})"
-                break
-            idle_why = str(ctx.get("idle_reason") or "").strip()
-            if idle_why:
-                reason = f"{name}: {idle_why[:40]}"
-                break
-            for b in ctx.get("blockers") or []:
-                code = str((b or {}).get("code") or "")
-                if code in ("regime_equity", "regime_crypto"):
-                    reason = "regime blocked (on purpose)"
+        if idle is not None:
+            reason = ""
+            for name, ctx in (ctx_map or {}).items():
+                if not isinstance(ctx, dict):
+                    continue
+                if ctx.get("regime_blocks_entry"):
+                    reason = f"regime blocked ({name})"
                     break
-                if code == "fully_deployed":
-                    reason = f"{name} fully deployed"
+                idle_why = str(ctx.get("idle_reason") or "").strip()
+                if idle_why:
+                    reason = f"{name}: {idle_why[:40]}"
                     break
+                for b in ctx.get("blockers") or []:
+                    code = str((b or {}).get("code") or "")
+                    if code in ("regime_equity", "regime_crypto"):
+                        reason = "regime blocked (on purpose)"
+                        break
+                    if code == "fully_deployed":
+                        reason = f"{name} fully deployed"
+                        break
+                if reason:
+                    break
+            if not reason and sess_lbl in ("WEEKEND", "HOLIDAY"):
+                reason = f"weekend equities wait ({sess_lbl})"
             if reason:
-                break
-        if not reason and sess_lbl in ("WEEKEND", "HOLIDAY"):
-            reason = f"weekend equities wait ({sess_lbl})"
-        if reason:
-            idle.setText(f"Idle: {reason[:48]}")
-            idle.setStyleSheet(
-                f"font-size: {ui_px(11)}px; font-weight: 600; color: #C62828; "
-                f"padding: {ui_px(2)}px {ui_px(8)}px;"
-            )
-        else:
-            idle.setText("Idle: —")
-            idle.setStyleSheet(
-                f"font-size: {ui_px(11)}px; font-weight: 600; "
-                f"padding: {ui_px(2)}px {ui_px(8)}px;"
-            )
+                idle.setText(f"Idle: {reason[:48]}")
+                idle.setStyleSheet(
+                    f"font-size: {ui_px(11)}px; font-weight: 600; color: #C62828; "
+                    f"padding: {ui_px(2)}px {ui_px(8)}px;"
+                )
+            else:
+                idle.setText("Idle: —")
+                idle.setStyleSheet(
+                    f"font-size: {ui_px(11)}px; font-weight: 600; "
+                    f"padding: {ui_px(2)}px {ui_px(8)}px;"
+                )
+        sleeve = getattr(self, "home_sleeve_chip", None)
+        if sleeve is not None:
+            note = getattr(self, "_last_sleeve_underfill", None)
+            try:
+                chip_txt, tip = _auto_cycle.sleeve_underfill_chip(note)
+            except Exception:
+                chip_txt, tip = "Sleeve: —", ""
+            sleeve.setText(chip_txt[:64])
+            sleeve.setToolTip(tip)
+            if note:
+                sleeve.setStyleSheet(
+                    f"font-size: {ui_px(11)}px; font-weight: 600; color: #EF6C00; "
+                    f"padding: {ui_px(2)}px {ui_px(8)}px;"
+                )
+            else:
+                sleeve.setStyleSheet(
+                    f"font-size: {ui_px(11)}px; font-weight: 600; "
+                    f"padding: {ui_px(2)}px {ui_px(8)}px;"
+                )
 
     def _set_home_coach_line(self, message: str):
         if hasattr(self, "home_coach_lbl"):
@@ -8868,11 +8971,12 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_locked_chip = QLabel("Locked: —")
         self.home_ach_chip = QLabel("ACH: —")
         self.home_idle_chip = QLabel("Idle: —")
+        self.home_sleeve_chip = QLabel("Sleeve: —")
         for chip in (
             self.home_dd_chip, self.home_loss_chip, self.home_regime_chip, self.home_stops_chip,
             self.home_overnight_chip, self.home_shadow_chip, self.home_fill_chip,
             self.home_pnl_chip, self.home_frac_chip, self.home_locked_chip,
-            self.home_ach_chip, self.home_idle_chip,
+            self.home_ach_chip, self.home_idle_chip, self.home_sleeve_chip,
         ):
             chip.setStyleSheet(
                 f"font-size: {ui_px(11)}px; font-weight: 600; padding: {ui_px(2)}px {ui_px(8)}px;"
@@ -8883,6 +8987,9 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.home_idle_chip.setToolTip(
             "Why buy engines are idle (regime, weekend, min book, BP)."
+        )
+        self.home_sleeve_chip.setToolTip(
+            "Sleeve fill coach — ≥2 cleared names leaving free BP (rails unchanged)."
         )
         self.home_repair_stops_btn = QPushButton("Repair stops")
         self.home_repair_stops_btn.setObjectName("repairStopsBtn")
@@ -9100,30 +9207,49 @@ class MarketAdvisorGUI(QMainWindow):
             self.log_event(f"[Blotter] refresh error: {e}")
             rows = []
         self._blotter_rows = rows
+        table_begin_fill(self.blotter_table)
         self.blotter_table.setRowCount(len(rows))
         for i, r in enumerate(rows):
             px = r.get("price")
             age = r.get("age_min")
+            qty = float(r.get("qty") or 0)
+            age_txt = (
+                (f"{age:.0f}m" if age < 120 else f"{age / 60:.1f}h")
+                if age is not None else "—"
+            )
             vals = [
-                "Working" if r["kind"] == "working" else ("Stop (paper)" if r.get("paper") else "Stop"),
-                r["broker"],
-                r["ticker"],
-                r["side"],
-                f"{float(r.get('qty') or 0):g}",
-                format_currency(px) if px else "—",
-                (f"{age:.0f}m" if age < 120 else f"{age / 60:.1f}h") if age is not None else "—",
-                str(r.get("status") or "")[:40],
+                ("Working" if r["kind"] == "working" else ("Stop (paper)" if r.get("paper") else "Stop"), None),
+                (r["broker"], None),
+                (r["ticker"], None),
+                (r["side"], None),
+                (f"{qty:g}", qty),
+                (format_currency(px) if px else "—", float(px) if px else None),
+                (age_txt, float(age) if age is not None else None),
+                (str(r.get("status") or "")[:40], None),
             ]
-            for col, text in enumerate(vals):
-                item = QTableWidgetItem(text)
+            for col, (text, sk) in enumerate(vals):
+                item = table_item(text, sort_key=sk)
                 if col == 0:
                     item.setToolTip(f"order id {r.get('order_id') or '—'}")
+                    item.setData(_ROW_REF_ROLE, i)
                 self.blotter_table.setItem(i, col, item)
+        table_end_fill(self.blotter_table)
 
     def _blotter_cancel_selected(self):
         rows = getattr(self, "_blotter_rows", None) or []
-        picked = sorted({ix.row() for ix in self.blotter_table.selectionModel().selectedRows()})
-        picked = [rows[i] for i in picked if 0 <= i < len(rows)]
+        picked = []
+        seen = set()
+        for ix in self.blotter_table.selectionModel().selectedRows():
+            ref_item = self.blotter_table.item(ix.row(), 0)
+            ref = ref_item.data(_ROW_REF_ROLE) if ref_item is not None else ix.row()
+            try:
+                ri = int(ref)
+            except (TypeError, ValueError):
+                ri = ix.row()
+            if ri in seen or not (0 <= ri < len(rows)):
+                continue
+            seen.add(ri)
+            picked.append(rows[ri])
         if not picked:
             QMessageBox.information(self, "Cancel orders", "Select one or more rows first.")
             return
@@ -9170,20 +9296,23 @@ class MarketAdvisorGUI(QMainWindow):
             rows = journal.read_recent(20)
             self._recent_trades_ui_rows = rows
             self._recent_trades_ui_at = now
+        table_begin_fill(self.recent_trades_table)
         self.recent_trades_table.setRowCount(len(rows))
         for i, row in enumerate(reversed(rows)):
             ts = str(row.get("timestamp", ""))[-19:]
+            px = float(row.get("price") or 0)
             vals = [
-                ts,
-                str(row.get("broker", "")),
-                str(row.get("side", "")),
-                str(row.get("ticker", "")),
-                format_currency(float(row.get("price") or 0)),
-                str(row.get("status", ""))[:48],
-                "Yes" if row.get("confirmed") else "No",
+                (ts, ts),
+                (str(row.get("broker", "")), None),
+                (str(row.get("side", "")), None),
+                (str(row.get("ticker", "")), None),
+                (format_currency(px), px),
+                (str(row.get("status", ""))[:48], None),
+                ("Yes" if row.get("confirmed") else "No", 1 if row.get("confirmed") else 0),
             ]
-            for col, text in enumerate(vals):
-                self.recent_trades_table.setItem(i, col, QTableWidgetItem(text))
+            for col, (text, sk) in enumerate(vals):
+                self.recent_trades_table.setItem(i, col, table_item(text, sort_key=sk))
+        table_end_fill(self.recent_trades_table)
         self.refresh_blotter()
 
     def build_portfolio_screen(self):
@@ -9846,6 +9975,7 @@ class MarketAdvisorGUI(QMainWindow):
             self.log_event(f"IPO calendar failed: {err}")
             return
 
+        table_begin_fill(self.ipo_table)
         self.ipo_table.setRowCount(len(ipos))
         self._ipo_row_links = []
         for row, ipo in enumerate(ipos):
@@ -9859,12 +9989,17 @@ class MarketAdvisorGUI(QMainWindow):
                 str(ipo.get("hint") or "—"),
                 str(ipo.get("note") or ""),
             ]
-            self._ipo_row_links.append(ipo.get("link") or "")
+            link = ipo.get("link") or ""
+            self._ipo_row_links.append(link)
             for col, text in enumerate(vals):
-                item = QTableWidgetItem(text)
+                item = table_item(text)
+                if col == 0:
+                    item.setData(_ROW_REF_ROLE, row)
+                    item.setData(Qt.UserRole, link)
                 if col == 6:
                     self._apply_ipo_hint_color(item, text)
                 self.ipo_table.setItem(row, col, item)
+        table_end_fill(self.ipo_table)
 
         extra = f" · {err}" if err else ""
         if hasattr(self, "ipo_status_lbl"):
@@ -9894,7 +10029,19 @@ class MarketAdvisorGUI(QMainWindow):
 
     def _on_ipo_row_open(self, row, _col):
         links = getattr(self, "_ipo_row_links", [])
-        url = links[row] if 0 <= row < len(links) else ""
+        ref_item = self.ipo_table.item(row, 0) if hasattr(self, "ipo_table") else None
+        url = ""
+        if ref_item is not None:
+            url = str(ref_item.data(Qt.UserRole) or "")
+            if not url:
+                try:
+                    ri = int(ref_item.data(_ROW_REF_ROLE))
+                    if 0 <= ri < len(links):
+                        url = links[ri] or ""
+                except (TypeError, ValueError):
+                    pass
+        if not url and 0 <= row < len(links):
+            url = links[row] or ""
         if not url:
             url = "https://finance.yahoo.com/calendar/ipo"
         try:
@@ -10092,9 +10239,16 @@ class MarketAdvisorGUI(QMainWindow):
     def _advisor_journal_show_detail(self, row, _col=None):
         """Full Advisor reasoning — table Brief is truncated for scanability."""
         store = getattr(self, "_advisor_journal_rows", None) or []
-        if row < 0 or row >= len(store):
+        ref_item = self.advisor_journal_table.item(row, 0) if hasattr(self, "advisor_journal_table") else None
+        idx = row
+        if ref_item is not None:
+            try:
+                idx = int(ref_item.data(_ROW_REF_ROLE))
+            except (TypeError, ValueError):
+                idx = row
+        if idx < 0 or idx >= len(store):
             return
-        r = store[row] or {}
+        r = store[idx] or {}
         tick = r.get("ticker") or "?"
         broker = r.get("broker") or "?"
         verdict = str(r.get("verdict") or "—").upper()
@@ -10131,6 +10285,7 @@ class MarketAdvisorGUI(QMainWindow):
 
             rows = aq.list_decisions(limit=150)
             self._advisor_journal_rows = list(rows)
+            table_begin_fill(self.advisor_journal_table)
             self.advisor_journal_table.setRowCount(len(rows))
             approve_n = skip_n = hold_n = apply_n = 0
             for i, r in enumerate(rows):
@@ -10149,18 +10304,21 @@ class MarketAdvisorGUI(QMainWindow):
                     hold_n += 1
                 if action in ("auto_apply", "approved"):
                     apply_n += 1
+                dollars = float(r.get("dollars") or 0)
                 vals = [
-                    when,
-                    str(r.get("broker") or ""),
-                    str(r.get("ticker") or ""),
-                    verdict.upper() if verdict and verdict != "—" else "—",
-                    action,
-                    str(r.get("source") or ""),
-                    f"{float(r.get('dollars') or 0):.2f}",
-                    str(r.get("brief") or r.get("detail") or "")[:160],
+                    (when, ts or None),
+                    (str(r.get("broker") or ""), None),
+                    (str(r.get("ticker") or ""), None),
+                    (verdict.upper() if verdict and verdict != "—" else "—", None),
+                    (action, None),
+                    (str(r.get("source") or ""), None),
+                    (f"{dollars:.2f}", dollars),
+                    (str(r.get("brief") or r.get("detail") or "")[:160], None),
                 ]
-                for col, text in enumerate(vals):
-                    item = QTableWidgetItem(text)
+                for col, (text, sk) in enumerate(vals):
+                    item = table_item(text, sort_key=sk)
+                    if col == 0:
+                        item.setData(_ROW_REF_ROLE, i)
                     if col == 3:
                         v = verdict.lower()
                         if v == "approve":
@@ -10172,6 +10330,7 @@ class MarketAdvisorGUI(QMainWindow):
                     if col == 4 and action == "hold_rails":
                         item.setForeground(QColor("#FFD54F" if self.dark_mode else "#F57F17"))
                     self.advisor_journal_table.setItem(i, col, item)
+            table_end_fill(self.advisor_journal_table)
             if hasattr(self, "advisor_journal_summary_lbl"):
                 self.advisor_journal_summary_lbl.setText(
                     f"{len(rows)} recent · approve {approve_n} · skip {skip_n} · "
@@ -10214,28 +10373,37 @@ class MarketAdvisorGUI(QMainWindow):
                 + f"\n{fq.get('note') or ''}"
             )
             fills = [r for r in rows if analytics._is_fill(r)][-40:]
+            table_begin_fill(self.exec_fills_table)
             self.exec_fills_table.setRowCount(len(fills))
             for i, r in enumerate(reversed(fills)):
                 slip = r.get("slippage_bps")
+                slip_key = None
                 if slip is None:
                     slip_txt = "—"
                 else:
                     try:
-                        slip_txt = f"{float(slip):+.1f}"
+                        slip_key = float(slip)
+                        slip_txt = f"{slip_key:+.1f}"
                     except (TypeError, ValueError):
                         slip_txt = "—"
                 fee = r.get("fee_paid") or r.get("fee_est")
+                try:
+                    fee_key = float(fee) if fee else None
+                except (TypeError, ValueError):
+                    fee_key = None
+                ts = str(r.get("timestamp") or "")[:19]
                 vals = [
-                    str(r.get("timestamp") or "")[:19],
-                    str(r.get("broker") or ""),
-                    str(r.get("side") or ""),
-                    str(r.get("ticker") or ""),
-                    slip_txt,
-                    format_currency(fee) if fee else "—",
-                    str(r.get("status") or "")[:48],
+                    (ts, ts),
+                    (str(r.get("broker") or ""), None),
+                    (str(r.get("side") or ""), None),
+                    (str(r.get("ticker") or ""), None),
+                    (slip_txt, slip_key),
+                    (format_currency(fee) if fee else "—", fee_key),
+                    (str(r.get("status") or "")[:48], None),
                 ]
-                for c, text in enumerate(vals):
-                    self.exec_fills_table.setItem(i, c, QTableWidgetItem(text))
+                for c, (text, sk) in enumerate(vals):
+                    self.exec_fills_table.setItem(i, c, table_item(text, sort_key=sk))
+            table_end_fill(self.exec_fills_table)
             self._last_execution_quality = {"fill_quality": fq, "feedback": fb, "shadow": sg}
         except Exception as e:
             self.exec_summary_lbl.setText(f"Execution quality error: {e}")
@@ -10793,10 +10961,12 @@ class MarketAdvisorGUI(QMainWindow):
 
         broker_rows = payload.get("broker_rows") or []
         if hasattr(self, "reports_broker_table"):
+            table_begin_fill(self.reports_broker_table)
             self.reports_broker_table.setRowCount(len(broker_rows))
             for i, vals in enumerate(broker_rows):
                 for c, text in enumerate(vals):
-                    self.reports_broker_table.setItem(i, c, QTableWidgetItem(str(text)))
+                    self.reports_broker_table.setItem(i, c, table_item(str(text)))
+            table_end_fill(self.reports_broker_table)
 
         if hasattr(self, "reports_engine_lbl"):
             self.reports_engine_lbl.setText(payload.get("engine_text") or "—")
@@ -18333,7 +18503,7 @@ class MarketAdvisorGUI(QMainWindow):
             px = float(price or 0)
         except (TypeError, ValueError):
             sh, cost, px = 0.0, 0.0, 0.0
-        item = QTableWidgetItem("—")
+        item = table_item("—", sort_key=None)
         if sh <= 0 or px <= 0 or cost <= 0:
             item.setToolTip(
                 "Net P&L needs shares, live price, and avg cost "
@@ -18363,6 +18533,7 @@ class MarketAdvisorGUI(QMainWindow):
         sign = "+" if net_pnl >= 0 else ""
         pct = net_roi * 100.0
         item.setText(f"{sign}{format_money(net_pnl)} ({sign}{pct:.1f}%)")
+        item.setData(_SORT_KEY_ROLE, float(net_pnl))
         gsign = "+" if gross_pnl >= 0 else ""
         item.setToolTip(
             f"Net after est. round-trip fees (~{fee_rt * 100:.2f}% / "
@@ -18383,8 +18554,18 @@ class MarketAdvisorGUI(QMainWindow):
 
     def _set_portfolio_mark_cols(self, row, shares, price, avg_cost=None):
         """Refresh Current Price, Total Value, and Net P&L for one portfolio row."""
-        self.portfolio_table.setItem(row, 4, QTableWidgetItem(format_currency(price)))
-        self.portfolio_table.setItem(row, 5, QTableWidgetItem(format_currency(shares * price)))
+        try:
+            px = float(price or 0)
+        except (TypeError, ValueError):
+            px = 0.0
+        try:
+            sh = float(shares or 0)
+        except (TypeError, ValueError):
+            sh = 0.0
+        self.portfolio_table.setItem(row, 4, table_item(format_currency(px), sort_key=px))
+        self.portfolio_table.setItem(
+            row, 5, table_item(format_currency(sh * px), sort_key=sh * px)
+        )
         if avg_cost is None:
             avg_cost = self._parse_portfolio_avg_cost(self.portfolio_table.item(row, 3))
         b_item = self.portfolio_table.item(row, 0)
@@ -18435,19 +18616,23 @@ class MarketAdvisorGUI(QMainWindow):
 
     def _on_portfolio_loaded(self, assets):
         assets = [a for a in (assets or []) if isinstance(a, dict) and a.get("ticker")]
+        table_begin_fill(self.portfolio_table)
         self.portfolio_table.setRowCount(len(assets))
         for row, a in enumerate(assets):
             broker_name = a.get('broker') or self.active_broker_name
-            t_item = QTableWidgetItem(str(a.get('ticker') or ""))
+            t_item = table_item(str(a.get('ticker') or ""))
             t_item.setCheckState(Qt.Checked)
             t_item.setData(Qt.UserRole, a.get('type', ''))
             t_item.setData(Qt.UserRole + 1, broker_name)
 
             price = float(a.get("live_price") or 0.0)
 
-            self.portfolio_table.setItem(row, 0, QTableWidgetItem(broker_name))
+            self.portfolio_table.setItem(row, 0, table_item(broker_name))
             self.portfolio_table.setItem(row, 1, t_item)
-            self.portfolio_table.setItem(row, 2, QTableWidgetItem(format_quantity(a.get('shares') or 0)))
+            shares = float(a.get("shares") or 0.0)
+            self.portfolio_table.setItem(
+                row, 2, table_item(format_quantity(shares), sort_key=shares)
+            )
             try:
                 _cost = float(a.get("cost") or 0)
             except (TypeError, ValueError):
@@ -18456,17 +18641,17 @@ class MarketAdvisorGUI(QMainWindow):
                 "cost ?" if _cost <= 0
                 else format_currency(_cost)
             )
-            cost_item = QTableWidgetItem(cost_txt)
+            cost_item = table_item(cost_txt, sort_key=_cost if _cost > 0 else None)
             if _cost <= 0:
                 cost_item.setToolTip(
                     "Cost basis unknown — TTP/scale-in/ROI gated until avg cost is available "
                     "(broker portfolio entry / journal / tracked / Settings → Cost basis paste)."
                 )
             self.portfolio_table.setItem(row, 3, cost_item)
-            shares = float(a.get("shares") or 0.0)
             self._set_portfolio_mark_cols(row, shares, price, avg_cost=_cost)
-            self.portfolio_table.setItem(row, 7, QTableWidgetItem("Pending..."))
-            self.portfolio_table.setItem(row, 8, QTableWidgetItem("Not Traded"))
+            self.portfolio_table.setItem(row, 7, table_item("Pending..."))
+            self.portfolio_table.setItem(row, 8, table_item("Not Traded"))
+        table_end_fill(self.portfolio_table)
         self._last_portfolio_assets = list(assets)
         try:
             self._refresh_cb_basis_chip()
@@ -18493,7 +18678,7 @@ class MarketAdvisorGUI(QMainWindow):
                 except Exception:
                     shares = 0.0
                 self._set_portfolio_mark_cols(row, shares, price)
-            action_item = QTableWidgetItem(action)
+            action_item = table_item(action)
             self.apply_color_formatting(action_item, action)
             self.portfolio_table.setItem(row, 7, action_item)
             return
@@ -18514,7 +18699,7 @@ class MarketAdvisorGUI(QMainWindow):
                 except Exception:
                     shares = 0.0
                 self._set_portfolio_mark_cols(row, shares, price)
-            action_item = QTableWidgetItem(action)
+            action_item = table_item(action)
             self.apply_color_formatting(action_item, action)
             self.portfolio_table.setItem(row, 7, action_item)
         self.set_working_state(False)
@@ -20837,6 +21022,13 @@ class MarketAdvisorGUI(QMainWindow):
                 return False
             return True
 
+        cleared_for_sleeve = len(ranked or [])
+        bp_at_sleeve_start = float(bp or 0.0)
+        try:
+            min_ticket_sleeve = float(self.settings.get("min_trade_dollars", 5.0) or 5.0)
+        except (TypeError, ValueError):
+            min_ticket_sleeve = 5.0
+
         for c in ranked:
             ticker = c.get("ticker") or ""
             asset_type = c.get("asset_type") or ""
@@ -22027,6 +22219,17 @@ class MarketAdvisorGUI(QMainWindow):
                     ap.get("ticker") for ap in (advisor_proposals or []) if isinstance(ap, dict)
                 ],
             )
+        used_sleeve = max(0.0, float(bp_at_sleeve_start) - float(bp or 0.0))
+        sleeve_note = _auto_cycle.sleeve_underfill_note(
+            broker_name,
+            cleared_n=cleared_for_sleeve,
+            buys_done=buys_done,
+            used_dollars=used_sleeve,
+            bp_start=bp_at_sleeve_start,
+            min_trade_dollars=min_ticket_sleeve,
+        )
+        if sleeve_note:
+            notes.append(sleeve_note)
         return {
             "fills": fills,
             "notes": notes,
@@ -22034,6 +22237,7 @@ class MarketAdvisorGUI(QMainWindow):
             "broker": broker_name,
             "advisor_proposals": advisor_proposals,
             "execute_skips": list(execute_skips),
+            "sleeve_underfill": sleeve_note,
         }
 
     def _on_buy_batch_done(self, payload, auto_mode=False, table=None):
@@ -22092,9 +22296,15 @@ class MarketAdvisorGUI(QMainWindow):
             row = fill.get("table_row")
             if table is not None and row is not None and row < table.rowCount():
                 try:
-                    table.setItem(int(row), 4, QTableWidgetItem(status))
+                    table.setItem(int(row), 4, table_item(status))
                 except Exception:
                     pass
+        sleeve_note = payload.get("sleeve_underfill")
+        self._last_sleeve_underfill = sleeve_note or None
+        try:
+            self._refresh_home_status_chips()
+        except Exception:
+            pass
         buys_done = int(payload.get("buys_done") or 0)
         rotate_ok = any(
             f.get("rotate_sell") and f.get("ok") for f in (payload.get("fills") or [])
@@ -22402,16 +22612,16 @@ class MarketAdvisorGUI(QMainWindow):
             act = str(action or "")
             # Zero-price crypto/equity: never look executable
             if px <= 0 or "Awaiting Price" in act:
-                table.setItem(row, 2, QTableWidgetItem("—"))
-                action_item = QTableWidgetItem("No quote (retry)")
+                table.setItem(row, 2, table_item("—"))
+                action_item = table_item("No quote (retry)")
                 self.apply_color_formatting(action_item, "DO NOT BUY")
                 table.setItem(row, 3, action_item)
                 t_item = table.item(row, 0)
                 if t_item is not None:
                     t_item.setCheckState(Qt.Unchecked)
                 continue
-            table.setItem(row, 2, QTableWidgetItem(format_currency(price)))
-            action_item = QTableWidgetItem(action)
+            table.setItem(row, 2, table_item(format_currency(price), sort_key=px))
+            action_item = table_item(action)
             self.apply_color_formatting(action_item, action)
             table.setItem(row, 3, action_item)
         self.set_working_state(False)
@@ -22603,17 +22813,19 @@ class MarketAdvisorGUI(QMainWindow):
 
     def _populate_opp_table(self, table, opps):
         rows = [o for o in (opps or []) if isinstance(o, dict) and (o.get("symbol") or o.get("ticker"))]
+        table_begin_fill(table)
         table.setRowCount(len(rows))
         for row, item in enumerate(rows):
             sym = str(item.get("symbol") or item.get("ticker") or "")
-            t_item = QTableWidgetItem(sym)
+            t_item = table_item(sym)
             t_item.setCheckState(Qt.Checked)
             t_item.setData(Qt.UserRole, item.get("type") or "")
             table.setItem(row, 0, t_item)
-            table.setItem(row, 1, QTableWidgetItem(str(item.get("type") or "")))
-            table.setItem(row, 2, QTableWidgetItem("Pending..."))
-            table.setItem(row, 3, QTableWidgetItem("Pending..."))
-            table.setItem(row, 4, QTableWidgetItem("Ready"))
+            table.setItem(row, 1, table_item(str(item.get("type") or "")))
+            table.setItem(row, 2, table_item("Pending..."))
+            table.setItem(row, 3, table_item("Pending..."))
+            table.setItem(row, 4, table_item("Ready"))
+        table_end_fill(table)
 
     def _bg_scan_and_score(self, scan_func):
         """Discover tickers, score, and pre-rank BUY candidates in one background job."""

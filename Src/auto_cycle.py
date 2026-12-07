@@ -85,6 +85,51 @@ def empty_after_rank_filter_note(broker_name: str, ranked_n: int) -> str:
     )
 
 
+def sleeve_underfill_note(
+    broker_name: str,
+    *,
+    cleared_n: int,
+    buys_done: int,
+    used_dollars: float,
+    bp_start: float,
+    min_trade_dollars: float = 5.0,
+) -> Optional[str]:
+    """Observability only — ≥2 cleared names but cycle used little of free BP.
+
+    Does not loosen fee/regime/max_buys rails. Home chip + activity log coach.
+    """
+    try:
+        cleared = int(cleared_n or 0)
+        done = int(buys_done or 0)
+        used = max(0.0, float(used_dollars or 0.0))
+        bp = float(bp_start or 0.0)
+        floor = float(min_trade_dollars or 5.0)
+    except (TypeError, ValueError):
+        return None
+    if cleared < 2 or done > 1 or bp <= 0:
+        return None
+    leftover = max(0.0, bp - used)
+    if leftover + 1e-9 < floor:
+        return None
+    return (
+        f"[{broker_name}] Sleeve underfilled — {cleared} names cleared, "
+        f"used ${used:.0f} of ${bp:.0f} BP"
+    )
+
+
+def sleeve_underfill_chip(note: Optional[str]) -> tuple[str, str]:
+    """Short Home chip + tooltip from sleeve_underfill_note (or clear)."""
+    text = str(note or "").strip()
+    if not text:
+        return "Sleeve: —", "Sleeve fill coach — shows when ≥2 cleared names leave free BP."
+    # "[RH] Sleeve underfilled — 3 names cleared, used $8 of $40 BP"
+    short = text
+    if "] " in short:
+        short = short.split("] ", 1)[-1]
+    tip = text + "\nRails unchanged — coach only (no auto-loosen)."
+    return f"Sleeve: {short[:52]}", tip
+
+
 def should_append_empty_after_rank_filter(notes, ranked) -> bool:
     """True when actionable emptied and notes lack a scale-in / skip outcome already."""
     if not ranked:

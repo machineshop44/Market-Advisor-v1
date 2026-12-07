@@ -14,13 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.45.2"
+__version__ = "1.45.3"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Home Next no longer says disconnected when BP cards are live; radar prefers "
-    "regime/weekend over fake no-BP; Override approve/reject labels; Getting "
-    "Started below Risk Posture; event_calendar.json ships in the installer."
+    "Column sort on list tables; sleeve-underfill coach when ≥2 cleared names "
+    "leave free BP (log + Home chip; rails unchanged)."
 )
 
 
