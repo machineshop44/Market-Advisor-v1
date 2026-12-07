@@ -2451,7 +2451,13 @@ def prefer_radar_skip_reason(
     skip = str(out.get("skip_reason") or "")
     skip_l = skip.lower()
     lying_no_bp = "no buying" in skip_l
-    if regime_caution or regime_blocks_entry or (eng == "CRYPTO" and regime_crypto_blocker):
+    prefer_regime = bool(
+        regime_caution or regime_blocks_entry or (eng == "CRYPTO" and regime_crypto_blocker)
+    )
+    out["_prefer_regime"] = prefer_regime
+    out["_prefer_warm"] = bool(warm_bp)
+    out["_bp"] = bp
+    if prefer_regime:
         out["skip_reason"] = "regime blocked (on purpose)"
     elif sess in ("WEEKEND", "HOLIDAY", "CLOSED") and eng not in ("CRYPTO", "INTRADAY"):
         out["skip_reason"] = f"weekend equities wait ({sess})"
@@ -2459,6 +2465,12 @@ def prefer_radar_skip_reason(
         out["skip_reason"] = "sizing gate — check stop / min ticket"
     elif warm_bp and (not skip or lying_no_bp) and float(out.get("aim") or 0) <= 0:
         out["skip_reason"] = "regime or fee gate — not zero cash"
+    elif lying_no_bp:
+        # Last resort: never leave the fake zero-cash string on Home.
+        out["skip_reason"] = (
+            "regime blocked (on purpose)" if prefer_regime
+            else "sizing gate — check stop / min ticket"
+        )
     return out
 
 
@@ -2475,8 +2487,18 @@ def format_capital_planner_label(snap: dict, *, money_fn=None) -> str:
     cap = int(snap.get("rotates_cap") or 0)
     if cap:
         parts.append(f"rotates {used}/{cap}")
+    skip = str(snap.get("skip_reason") or "").strip()
+    # Never paint the trust-killer "no buying power" when Home already knows
+    # cash is warm or Idle says regime (stale radar refresh race).
+    if skip and "no buying" in skip.lower():
+        if snap.get("_prefer_regime"):
+            skip = "regime blocked (on purpose)"
+        elif snap.get("_prefer_warm") or dep > 0:
+            skip = "sizing gate — check stop / min ticket"
+        else:
+            skip = "sizing gate — check stop / min ticket"
     if rot.get("funder"):
         parts.append(f"rotate via {rot.get('funder')}")
-    elif snap.get("skip_reason"):
-        parts.append(str(snap.get("skip_reason"))[:40])
+    elif skip:
+        parts.append(skip[:40])
     return " · ".join(parts)

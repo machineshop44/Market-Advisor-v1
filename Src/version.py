@@ -14,12 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.45.5"
+__version__ = "1.45.6"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Next never says Arm while Auto-Trader is ON; Capital prefers regime/sizing "
-    "over fake no-BP when cash is warm (matches Idle chip)."
+    "Capital never shows fake no-BP when Idle says regime / cash is warm; "
+    "scanner scores paint by ticker so sort cannot mis-map BTC price onto XRP."
 )
 
 

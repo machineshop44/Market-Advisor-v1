@@ -6317,6 +6317,11 @@ class MarketAdvisorGUI(QMainWindow):
     def _format_trader_context_home(self, ctx_map: dict | None = None) -> str:
         """Compact Home summary — detail lives on ACH/Idle/regime chips."""
         self._refresh_home_status_chips(ctx_map)
+        # Capital planner can race ahead of trader-context; refresh once Idle knows regime.
+        try:
+            QTimer.singleShot(0, self._refresh_home_desk_radar)
+        except Exception:
+            pass
         bals = getattr(self, "_last_balance_totals", {}) or {}
         day_pnl = 0.0
         try:
@@ -22631,28 +22636,70 @@ class MarketAdvisorGUI(QMainWindow):
             self.set_working_state(True, "Scoring opportunities...")
             self.run_thread(self._bg_score_opportunities, lambda res: self._on_opportunities_scored(table, res), items)
 
+    def _table_row_for_ticker(self, table, ticker, *, ticker_col=0, fallback_row=None):
+        """Resolve row by ticker so column-sort cannot mis-paint prices (XRP≠BTC)."""
+        tu = str(ticker or "").upper().replace("-USD", "")
+        if tu:
+            for r in range(table.rowCount()):
+                it = table.item(r, ticker_col)
+                if not it:
+                    continue
+                if str(it.text() or "").upper().replace("-USD", "") == tu:
+                    return r
+        try:
+            fr = int(fallback_row)
+        except (TypeError, ValueError):
+            return -1
+        return fr if 0 <= fr < table.rowCount() else -1
+
     def _on_opportunities_scored(self, table, results):
-        for row, price, action, asset_type, err in results:
-            if row >= table.rowCount(): continue
-            try:
-                px = float(price or 0.0)
-            except (TypeError, ValueError):
-                px = 0.0
-            act = str(action or "")
-            # Zero-price crypto/equity: never look executable
-            if px <= 0 or "Awaiting Price" in act:
-                table.setItem(row, 2, table_item("—"))
-                action_item = table_item("No quote (retry)")
-                self.apply_color_formatting(action_item, "DO NOT BUY")
+        table_begin_fill(table)
+        try:
+            for item in results or []:
+                row = item[0] if item else 0
+                price = item[1] if len(item) > 1 else 0
+                action = item[2] if len(item) > 2 else ""
+                err = item[4] if len(item) > 4 else None
+                ticker = item[5] if len(item) > 5 else None
+                row = self._table_row_for_ticker(
+                    table, ticker, ticker_col=0, fallback_row=row,
+                )
+                if row < 0:
+                    continue
+                try:
+                    px = float(price or 0.0)
+                except (TypeError, ValueError):
+                    px = 0.0
+                act = str(action or "")
+                # Zero-price crypto/equity: never look executable
+                if px <= 0 or "Awaiting Price" in act:
+                    table.setItem(row, 2, table_item("—"))
+                    action_item = table_item("No quote (retry)")
+                    self.apply_color_formatting(action_item, "DO NOT BUY")
+                    table.setItem(row, 3, action_item)
+                    t_item = table.item(row, 0)
+                    if t_item is not None:
+                        t_item.setCheckState(Qt.Unchecked)
+                    continue
+                # Hard sanity: crypto quote that looks like BTC spot on a non-BTC row
+                t_now = ""
+                try:
+                    t_now = str((table.item(row, 0).text() if table.item(row, 0) else "") or "")
+                except Exception:
+                    t_now = str(ticker or "")
+                tu = t_now.upper().replace("-USD", "")
+                if tu and tu != "BTC" and px >= 10000:
+                    table.setItem(row, 2, table_item("—"))
+                    action_item = table_item("Bad quote (retry)")
+                    self.apply_color_formatting(action_item, "DO NOT BUY")
+                    table.setItem(row, 3, action_item)
+                    continue
+                table.setItem(row, 2, table_item(format_currency(price), sort_key=px))
+                action_item = table_item(action)
+                self.apply_color_formatting(action_item, action)
                 table.setItem(row, 3, action_item)
-                t_item = table.item(row, 0)
-                if t_item is not None:
-                    t_item.setCheckState(Qt.Unchecked)
-                continue
-            table.setItem(row, 2, table_item(format_currency(price), sort_key=px))
-            action_item = table_item(action)
-            self.apply_color_formatting(action_item, action)
-            table.setItem(row, 3, action_item)
+        finally:
+            table_end_fill(table)
         self.set_working_state(False)
 
     def _gather_table_data_for_scoring(self, table):
@@ -22789,7 +22836,9 @@ class MarketAdvisorGUI(QMainWindow):
                 row, ticker, shares, avg_cost, asset_type = entry[:5]
                 if deadline is not None and time.time() > deadline:
                     budget_skipped += 1
-                    results.append((row, 0.0, "SKIPPED (scan time budget)", asset_type, None))
+                    results.append(
+                        (row, 0.0, "SKIPPED (scan time budget)", asset_type, None, ticker)
+                    )
                     continue
                 is_crypto = "crypto" in str(asset_type).lower() or ticker.upper() in KNOWN_CRYPTOS
                 is_crypto_mover = "crypto mover" in str(asset_type).lower()
@@ -22823,7 +22872,7 @@ class MarketAdvisorGUI(QMainWindow):
                         ticker, is_penny_stock=is_penny, broker_id=broker_id,
                         live_price=price, posture=posture,
                     )
-                results.append((row, price, action, asset_type, None))
+                results.append((row, price, action, asset_type, None, ticker))
         if budget_skipped:
             self._throttled_log(
                 f"{self.cycle_broker_name}:scan_budget",
@@ -23492,6 +23541,29 @@ class MarketAdvisorGUI(QMainWindow):
                                 for b in _c.get("blockers") or []:
                                     if isinstance(b, dict) and b.get("code") == "regime_crypto":
                                         regime_crypto = True
+                        idle_txt = ""
+                        try:
+                            idle_txt = str(
+                                getattr(self, "home_idle_chip", None).text()
+                                if hasattr(self, "home_idle_chip") else ""
+                            )
+                        except Exception:
+                            idle_txt = ""
+                        if "regime" in idle_txt.lower():
+                            regime_blocks = True
+                        # Also treat any warm Home card BP as cash-present.
+                        if bp <= 5 and eq <= 5:
+                            for attr in (
+                                "home_rh_bp_lbl", "home_cb_bp_lbl", "home_et_bp_lbl",
+                            ):
+                                try:
+                                    t = str(getattr(self, attr).text() or "")
+                                    n = _parse_sort_number(t)
+                                    if n is not None and n > 5:
+                                        bp = max(bp, float(n))
+                                        break
+                                except Exception:
+                                    pass
                         cap = _auto_cycle.prefer_radar_skip_reason(
                             cap,
                             buying_power=bp,

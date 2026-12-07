@@ -72,6 +72,24 @@ class TestRadarSkipRegimeWins(unittest.TestCase):
         )
         self.assertEqual(cap.get("skip_reason"), "regime blocked (on purpose)")
         self.assertNotIn("buying power", str(cap.get("skip_reason") or "").lower())
+        label = ac.format_capital_planner_label(cap, money_fn=lambda x: f"${float(x):.2f}")
+        self.assertNotIn("buying power", label.lower())
+        self.assertIn("regime blocked", label.lower())
+
+    def test_label_never_emits_no_buying_power(self):
+        # Stale cap that skipped prefer — format must still sanitize.
+        label = ac.format_capital_planner_label(
+            {
+                "ticker": "ETH",
+                "deployable": 0.0,
+                "aim": 0.0,
+                "skip_reason": "no buying power",
+                "_prefer_regime": True,
+            },
+            money_fn=lambda x: f"${float(x):.2f}",
+        )
+        self.assertNotIn("buying power", label.lower())
+        self.assertIn("regime", label.lower())
 
 
 if __name__ == "__main__":
