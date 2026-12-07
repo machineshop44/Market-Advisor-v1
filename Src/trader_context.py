@@ -99,6 +99,14 @@ def build_trader_context(
     blockers: list[dict[str, str]] = []
     if halted:
         blockers.append({"code": "halt", "message": "Panic halt — all brokers disarmed"})
+    # Live book heals a stale disconnected flag (Home was lying while BP cards were warm).
+    try:
+        _eq = float(equity or 0.0)
+        _bp = float(buying_power or 0.0)
+    except (TypeError, ValueError):
+        _eq, _bp = 0.0, 0.0
+    if not connected and (_eq > 1.0 or _bp > 1.0):
+        connected = True
     if not connected:
         blockers.append({"code": "offline", "message": f"{broker_name} disconnected"})
     if reauth_needed:

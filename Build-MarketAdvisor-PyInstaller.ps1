@@ -103,6 +103,12 @@ $args = @(
     "--hidden-import", "qrcode.image.pil",
     "--hidden-import", "PIL",
     "--hidden-import", "PIL.Image",
+    "--hidden-import", "desk_mode",
+    "--hidden-import", "desk_orchestration",
+    "--hidden-import", "market_calendar",
+    "--hidden-import", "shadow_book",
+    "--hidden-import", "trader_context",
+    "--add-data", "$src\event_calendar.json;.",
     $entry
 )
 

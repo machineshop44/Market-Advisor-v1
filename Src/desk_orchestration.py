@@ -336,13 +336,39 @@ def next_desk_action(
                         break
         except (TypeError, ValueError):
             total_eq = None
+    any_armed = False
     for name, ctx in by_broker.items():
         if not isinstance(ctx, dict):
             continue
-        blockers = ctx.get("blockers") or []
+        if ctx.get("armed"):
+            any_armed = True
+        blockers = list(ctx.get("blockers") or [])
+        # Drop lying "disconnected" when the same ctx shows funded equity/BP.
+        try:
+            book = float(
+                ctx.get("equity")
+                or ctx.get("deployable_bp")
+                or ctx.get("buying_power")
+                or ctx.get("p_val")
+                or 0.0
+            )
+        except (TypeError, ValueError):
+            book = 0.0
+        if book > 1.0:
+            blockers = [
+                b for b in blockers
+                if not (isinstance(b, dict) and b.get("code") == "offline")
+            ]
         code = str((blockers[0] or {}).get("code") or "") if blockers else ""
+        # Prefer arm guidance over Scan… when Auto-Trader is OFF (post-upgrade gotcha).
+        if not ctx.get("armed"):
+            parts.append(f"Arm {name} to resume buys")
+            continue
         if ctx.get("can_place_new_buy"):
             parts.append(f"Scan {name} breakouts/crypto (autosized to BP)")
+            continue
+        if code == "disarmed":
+            parts.append(f"Arm {name} to resume buys")
             continue
         if code == "fully_deployed":
             parts.append(f"Wait {name} exit or partial TTP to free cash")
@@ -350,8 +376,15 @@ def next_desk_action(
             parts.append(f"{name} DD pause — sells only until recovery")
         elif code == "low_bp":
             parts.append(f"{name} low BP — deposit or exit to fund")
+        elif code in ("regime_equity", "regime_crypto"):
+            parts.append(f"{name}: regime blocked (on purpose)")
         elif blockers:
-            parts.append(f"{name}: {(blockers[0] or {}).get('message') or code}")
+            msg = str((blockers[0] or {}).get("message") or code)
+            if "disconnected" in msg.lower() and book > 1.0:
+                continue
+            parts.append(f"{name}: {msg}")
+    if not any_armed and not parts:
+        return "Arm Auto-Trader to resume buy cycles (brokers connected)."
     if focus and focus_parks_buys(
         "Robinhood", focus, settings or {}, combined_equity=total_eq,
     ):

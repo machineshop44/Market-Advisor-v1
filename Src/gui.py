@@ -6168,6 +6168,9 @@ class MarketAdvisorGUI(QMainWindow):
             equity = float(snap.get("p_val") or 0)
             b = self.brokers.get(name)
             connected = bool(getattr(b, "is_connected", False)) or self.paper_mode
+            # Warm balance cache ⇒ don't claim offline for Home / Next copy
+            if not connected and (equity > 1.0 or bp > 1.0):
+                connected = True
             reauth = bool(getattr(self, "_broker_manual_auth_needed", {}).get(name))
             armed = bool(self.auto_trade_enabled.get(name))
             dd_paused = False
@@ -8967,13 +8970,13 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_advisor_lbl.setWordWrap(True)
         self.home_advisor_lbl.setStyleSheet(f"font-size: {ui_px(11)}px;")
         adv_btn_row = QHBoxLayout()
-        self.home_advisor_approve_btn = QPushButton("Approve top")
+        self.home_advisor_approve_btn = QPushButton("Override: approve top")
         self.home_advisor_approve_btn.setToolTip(
             "Override queue — execute the oldest pending proposal now (live). "
             "Not a second strategy; desk auto-pilot still decides when the queue is empty."
         )
         self.home_advisor_approve_btn.clicked.connect(self._advisor_approve_top)
-        self.home_advisor_reject_btn = QPushButton("Reject all")
+        self.home_advisor_reject_btn = QPushButton("Override: reject all")
         self.home_advisor_reject_btn.setToolTip(
             "Override queue — dismiss all pending proposals (manual override of the ask-before-apply queue)."
         )
@@ -10994,20 +10997,6 @@ class MarketAdvisorGUI(QMainWindow):
         layout.addWidget(desk_group)
         self._refresh_desk_mode_settings_tip()
 
-        # Getting Started — reopen the first-run wizard anytime
-        gs_row = QHBoxLayout()
-        gs_row.setSpacing(ui_px(10))
-        self.getting_started_btn = QPushButton("Getting Started…")
-        self.getting_started_btn.setToolTip(
-            "Risk posture, broker connect, and Discord — same 3-step wizard as first launch"
-        )
-        self.getting_started_btn.clicked.connect(
-            lambda: self._open_first_run_wizard(force=True)
-        )
-        gs_row.addWidget(self.getting_started_btn)
-        gs_row.addStretch(1)
-        layout.addLayout(gs_row)
-
         # --- Risk Posture (intensity); fine-tunes under Advanced ---
         from scoring import RISK_POSTURE_PROFILES, normalize_risk_posture, get_risk_posture_profile
 
@@ -11095,6 +11084,20 @@ class MarketAdvisorGUI(QMainWindow):
 
         posture_group.setLayout(posture_outer)
         layout.addWidget(posture_group)
+
+        # Getting Started — after Desk + Risk Posture (not between identity knobs)
+        gs_row = QHBoxLayout()
+        gs_row.setSpacing(ui_px(10))
+        self.getting_started_btn = QPushButton("Getting Started…")
+        self.getting_started_btn.setToolTip(
+            "Risk posture, broker connect, and Discord — same 3-step wizard as first launch"
+        )
+        self.getting_started_btn.clicked.connect(
+            lambda: self._open_first_run_wizard(force=True)
+        )
+        gs_row.addWidget(self.getting_started_btn)
+        gs_row.addStretch(1)
+        layout.addLayout(gs_row)
 
         # Cost basis — collapsed by default (rare fix)
         basis_toggle = QHBoxLayout()
@@ -23214,14 +23217,34 @@ class MarketAdvisorGUI(QMainWindow):
                         sess = str(
                             (self.get_equity_session_info() or {}).get("label") or ""
                         ).upper()
+                        eng = str(lead.get("engine") or "").upper()
+                        warm_bp = bp > 5 or eq > 5
+                        # If snap used empty BP but cards show cash, heal for label.
+                        if float(cap.get("deployable") or 0) <= 0 and warm_bp:
+                            try:
+                                cap["deployable"] = round(max(bp, eq * 0.5), 2)
+                            except Exception:
+                                pass
                         if bool(lead.get("regime_caution")) or ctx.get("regime_blocks_entry"):
                             cap["skip_reason"] = "regime blocked (on purpose)"
-                        elif sess in ("WEEKEND", "HOLIDAY", "CLOSED") and str(
-                            lead.get("engine") or ""
-                        ).upper() not in ("CRYPTO", "INTRADAY"):
+                        elif eng == "CRYPTO" and any(
+                            (b or {}).get("code") == "regime_crypto"
+                            for b in (ctx.get("blockers") or [])
+                            if isinstance(b, dict)
+                        ):
+                            cap["skip_reason"] = "regime blocked (on purpose)"
+                        elif sess in ("WEEKEND", "HOLIDAY", "CLOSED") and eng not in (
+                            "CRYPTO", "INTRADAY",
+                        ):
                             cap["skip_reason"] = f"weekend equities wait ({sess})"
-                        elif bp > 5 and str(cap.get("skip_reason") or "").startswith("no buying"):
+                        elif warm_bp and str(cap.get("skip_reason") or "").lower().startswith(
+                            "no buying"
+                        ):
                             cap["skip_reason"] = "sizing gate — check stop / min ticket"
+                        elif warm_bp and not cap.get("skip_reason") and float(
+                            cap.get("aim") or 0
+                        ) <= 0:
+                            cap["skip_reason"] = "regime or fee gate — not zero cash"
                     except Exception:
                         pass
                     self._last_capital_planner = cap

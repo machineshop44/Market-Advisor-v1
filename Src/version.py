@@ -14,13 +14,13 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.45.1"
+__version__ = "1.45.2"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Settings: Desk mode above Risk Posture; cost basis collapsed; Home ACH/Idle "
-    "chips; radar prefers regime/weekend copy over fake no-BP; Advisor packet "
-    "includes desk_mode + sleeve gate. Fee bars unchanged."
+    "Home Next no longer says disconnected when BP cards are live; radar prefers "
+    "regime/weekend over fake no-BP; Override approve/reject labels; Getting "
+    "Started below Risk Posture; event_calendar.json ships in the installer."
 )
 
 

@@ -78,7 +78,8 @@ if (-not $InstallerOnly) {
     New-Item -ItemType Directory -Force -Path $StageSrc | Out-Null
     Get-ChildItem $Src -File | Where-Object {
         $_.Name -match '\.(py|ico|png|jpg|svg|qss)$' -or
-        $_.Name -eq "settings.example.json"
+        $_.Name -eq "settings.example.json" -or
+        $_.Name -eq "event_calendar.json"
     } | ForEach-Object { Copy-Item $_.FullName $StageSrc -Force }
 
     # Always useful empty dirs / optional TLS module folder structure
@@ -216,7 +217,9 @@ Copy-Item (Join-Path $DistApp "_internal") (Join-Path $InstallerPayload "_intern
 $PaySrc = Join-Path $InstallerPayload "Src"
 New-Item -ItemType Directory -Force -Path $PaySrc | Out-Null
 Get-ChildItem $Src -File | Where-Object {
-    $_.Name -match '\.(py|ico|png|jpg|svg|qss)$' -or $_.Name -eq "settings.example.json"
+    $_.Name -match '\.(py|ico|png|jpg|svg|qss)$' -or
+    $_.Name -eq "settings.example.json" -or
+    $_.Name -eq "event_calendar.json"
 } | ForEach-Object { Copy-Item $_.FullName $PaySrc -Force }
 Copy-Item (Join-Path $Packaging "INSTALL-PLEX.txt") $InstallerPayload -Force
 
