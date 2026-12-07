@@ -16287,14 +16287,31 @@ class MarketAdvisorGUI(QMainWindow):
         except Exception:
             self.home_profit_cmd_lbl.setText("Command center: —")
 
+    def _overlay_live_armed_flags(self, ctx_map: dict | None) -> dict:
+        """Patch cached trader ctx with live Auto-Trader arm state (Next copy)."""
+        out = dict(ctx_map or {})
+        for name in BROKER_NAMES:
+            ctx = dict(out.get(name) or {})
+            live = bool(self.auto_trade_enabled.get(name))
+            ctx["armed"] = live
+            if live:
+                blockers = [
+                    b for b in (ctx.get("blockers") or [])
+                    if not (isinstance(b, dict) and b.get("code") == "disarmed")
+                ]
+                ctx["blockers"] = blockers
+            out[name] = ctx
+        return out
+
     def _apply_profit_command_center(self, summary, ctx_map=None, focus=None):
         if not hasattr(self, "home_profit_cmd_lbl") or not isinstance(summary, dict):
             return
         import analytics
         import desk_orchestration as do
         ctx_map = ctx_map if ctx_map is not None else (
-            self._get_trader_context_map(max_age=120.0, allow_build=False)
+            self._get_trader_context_map(max_age=30.0, allow_build=True)
         )
+        ctx_map = self._overlay_live_armed_flags(ctx_map)
         focus = focus or do.resolve_focus_broker(ctx_map, self.settings)
         eng = analytics.format_engine_pnl_line(
             summary.get("by_engine"), money_fmt=format_currency, limit=3,
@@ -16971,6 +16988,8 @@ class MarketAdvisorGUI(QMainWindow):
             self._exit_watch_brokers.add(broker_name)
             self._panic_halted = False
             self._set_broker_arm_intent(broker_name, True)
+            # Invalidate cached trader ctx so Next never says Arm from a pre-arm snapshot.
+            self._last_trader_context_at = 0.0
             # Force an immediate first pulse for this broker (don't wait a full interval)
             self.last_crypto_time[broker_name] = 0
             self.last_port_time[broker_name] = 0
@@ -23456,17 +23475,29 @@ class MarketAdvisorGUI(QMainWindow):
                             (self.get_equity_session_info() or {}).get("label") or ""
                         ).upper()
                         eng = str(lead.get("engine") or "").upper()
+                        ctx_map = getattr(self, "_last_trader_context", None) or {}
+                        regime_blocks = bool(ctx.get("regime_blocks_entry"))
                         regime_crypto = any(
                             (b or {}).get("code") == "regime_crypto"
                             for b in (ctx.get("blockers") or [])
                             if isinstance(b, dict)
                         )
+                        # Idle chip scans all brokers — Capital must match that honesty.
+                        if not regime_blocks or not regime_crypto:
+                            for _c in (ctx_map or {}).values():
+                                if not isinstance(_c, dict):
+                                    continue
+                                if _c.get("regime_blocks_entry"):
+                                    regime_blocks = True
+                                for b in _c.get("blockers") or []:
+                                    if isinstance(b, dict) and b.get("code") == "regime_crypto":
+                                        regime_crypto = True
                         cap = _auto_cycle.prefer_radar_skip_reason(
                             cap,
                             buying_power=bp,
                             equity=eq,
                             regime_caution=bool(lead.get("regime_caution")),
-                            regime_blocks_entry=bool(ctx.get("regime_blocks_entry")),
+                            regime_blocks_entry=regime_blocks,
                             regime_crypto_blocker=regime_crypto,
                             engine=eng,
                             session_label=sess,

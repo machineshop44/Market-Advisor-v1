@@ -14,13 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.45.4"
+__version__ = "1.45.5"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Keep Auto-Trader arm intent across install/restart; radar skip prefers "
-    "regime/sizing over fake no-BP when cash is warm; Advisor Override copy; "
-    "CRYPTO/scan stall unlock 300s."
+    "Next never says Arm while Auto-Trader is ON; Capital prefers regime/sizing "
+    "over fake no-BP when cash is warm (matches Idle chip)."
 )
 
 

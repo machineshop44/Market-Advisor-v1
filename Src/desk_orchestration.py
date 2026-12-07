@@ -336,12 +336,14 @@ def next_desk_action(
                         break
         except (TypeError, ValueError):
             total_eq = None
-    any_armed = False
+    # Pass 1 — live armed set (never nag Arm when the desk is already ON).
+    any_armed = any(
+        isinstance(c, dict) and c.get("armed") for c in (by_broker or {}).values()
+    )
     for name, ctx in by_broker.items():
         if not isinstance(ctx, dict):
             continue
-        if ctx.get("armed"):
-            any_armed = True
+        armed = bool(ctx.get("armed"))
         blockers = list(ctx.get("blockers") or [])
         # Drop lying "disconnected" when the same ctx shows funded equity/BP.
         try:
@@ -359,16 +361,39 @@ def next_desk_action(
                 b for b in blockers
                 if not (isinstance(b, dict) and b.get("code") == "offline")
             ]
+        # Armed brokers must not keep a stale "disarmed" blocker in Next copy.
+        if armed:
+            blockers = [
+                b for b in blockers
+                if not (isinstance(b, dict) and b.get("code") == "disarmed")
+            ]
+        codes = {
+            str((b or {}).get("code") or "")
+            for b in blockers
+            if isinstance(b, dict)
+        }
         code = str((blockers[0] or {}).get("code") or "") if blockers else ""
-        # Prefer arm guidance over Scan… when Auto-Trader is OFF (post-upgrade gotcha).
-        if not ctx.get("armed"):
+        regime_blocked = bool(
+            ctx.get("regime_blocks_entry")
+            or "regime_equity" in codes
+            or "regime_crypto" in codes
+        )
+        if not armed:
+            # Desk already ON elsewhere — don't trust-kill with Arm while cycles run.
+            if any_armed:
+                continue
             parts.append(f"Arm {name} to resume buys")
+            continue
+        if regime_blocked:
+            parts.append(f"{name}: regime blocked (on purpose)")
             continue
         if ctx.get("can_place_new_buy"):
             parts.append(f"Scan {name} breakouts/crypto (autosized to BP)")
             continue
         if code == "disarmed":
-            parts.append(f"Arm {name} to resume buys")
+            # Should not reach here when armed=True; keep as last-resort OFF hint.
+            if not any_armed:
+                parts.append(f"Arm {name} to resume buys")
             continue
         if code == "fully_deployed":
             parts.append(f"Wait {name} exit or partial TTP to free cash")
@@ -376,8 +401,6 @@ def next_desk_action(
             parts.append(f"{name} DD pause — sells only until recovery")
         elif code == "low_bp":
             parts.append(f"{name} low BP — deposit or exit to fund")
-        elif code in ("regime_equity", "regime_crypto"):
-            parts.append(f"{name}: regime blocked (on purpose)")
         elif blockers:
             msg = str((blockers[0] or {}).get("message") or code)
             if "disconnected" in msg.lower() and book > 1.0:
@@ -389,7 +412,11 @@ def next_desk_action(
         "Robinhood", focus, settings or {}, combined_equity=total_eq,
     ):
         # only mention focus when exclusive park is on and multi-broker
-        buyable = [n for n, c in by_broker.items() if c.get("can_place_new_buy")]
+        buyable = [
+            n for n, c in by_broker.items()
+            if isinstance(c, dict) and c.get("can_place_new_buy")
+            and not c.get("regime_blocks_entry")
+        ]
         if len(buyable) == 1 and buyable[0] == focus:
             return f"Focus {focus} — " + (parts[0] if parts else "awaiting scan signals")
     if parts:

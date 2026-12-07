@@ -2448,15 +2448,16 @@ def prefer_radar_skip_reason(
             pass
     eng = str(engine or "").upper()
     sess = str(session_label or "").upper()
-    if regime_caution or regime_blocks_entry:
-        out["skip_reason"] = "regime blocked (on purpose)"
-    elif eng == "CRYPTO" and regime_crypto_blocker:
+    skip = str(out.get("skip_reason") or "")
+    skip_l = skip.lower()
+    lying_no_bp = "no buying" in skip_l
+    if regime_caution or regime_blocks_entry or (eng == "CRYPTO" and regime_crypto_blocker):
         out["skip_reason"] = "regime blocked (on purpose)"
     elif sess in ("WEEKEND", "HOLIDAY", "CLOSED") and eng not in ("CRYPTO", "INTRADAY"):
         out["skip_reason"] = f"weekend equities wait ({sess})"
-    elif warm_bp and str(out.get("skip_reason") or "").lower().startswith("no buying"):
+    elif lying_no_bp and warm_bp:
         out["skip_reason"] = "sizing gate — check stop / min ticket"
-    elif warm_bp and not out.get("skip_reason") and float(out.get("aim") or 0) <= 0:
+    elif warm_bp and (not skip or lying_no_bp) and float(out.get("aim") or 0) <= 0:
         out["skip_reason"] = "regime or fee gate — not zero cash"
     return out
 
