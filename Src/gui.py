@@ -22988,7 +22988,10 @@ class MarketAdvisorGUI(QMainWindow):
             self.settings.get("advisor_ask_before_apply", True)
         ) and bool(self.settings.get("allow_buys_when_regime_blocked", False))
         with SuppressPrints():
-            for row, price, action, asset_type, err in results:
+            for item in results or []:
+                row, price, action, asset_type, err, ticker_res = _auto_cycle.unpack_score_result(
+                    item
+                )
                 action_u = str(action).upper()
                 regime_only = (
                     "DO NOT BUY" in action_u
@@ -23000,12 +23003,19 @@ class MarketAdvisorGUI(QMainWindow):
                         continue
                 elif "BUY" not in action_u:
                     continue
-                if row >= len(opps):
+                opp_row = {}
+                try:
+                    ri = int(row)
+                except (TypeError, ValueError):
+                    ri = -1
+                if 0 <= ri < len(opps) and isinstance(opps[ri], dict):
+                    opp_row = opps[ri]
+                ticker = (
+                    str(ticker_res or "").strip()
+                    or str(opp_row.get("symbol") or opp_row.get("ticker") or "")
+                )
+                if not ticker:
                     continue
-                opp_row = opps[row]
-                if not isinstance(opp_row, dict):
-                    continue
-                ticker = opp_row.get("symbol") or opp_row.get("ticker") or ""
                 atype = asset_type or opp_row.get("type", "")
                 is_crypto = "crypto" in str(atype).lower() or ticker.upper() in KNOWN_CRYPTOS
                 tu = ticker.upper()
@@ -23164,9 +23174,14 @@ class MarketAdvisorGUI(QMainWindow):
         ]
         results = self._bg_score_portfolio(items)
         # Attach live prices from scoring results for any UI paint
-        for row, price, action, asset_type, err in results:
-            if row < len(assets):
-                assets[row]["live_price"] = float(price or 0.0)
+        for item in results or []:
+            row, price, action, asset_type, err, _tick = _auto_cycle.unpack_score_result(item)
+            try:
+                ri = int(row)
+            except (TypeError, ValueError):
+                continue
+            if ri < len(assets):
+                assets[ri]["live_price"] = float(price or 0.0)
         # Broker must travel with the payload — Advisor apply can stomp _cycle_broker
         # while this job is in flight (run_thread, not the auto queue).
         return {
@@ -23257,10 +23272,15 @@ class MarketAdvisorGUI(QMainWindow):
             self.cycle_finished()
             return
 
-        for row, price, action, asset_type, err in results:
-            if row >= len(assets):
+        for item in results or []:
+            row, price, action, asset_type, err, _tick = _auto_cycle.unpack_score_result(item)
+            try:
+                ri = int(row)
+            except (TypeError, ValueError):
                 continue
-            a = assets[row]
+            if ri >= len(assets):
+                continue
+            a = assets[ri]
             if not isinstance(a, dict):
                 continue
             ticker = a.get("ticker") or ""
@@ -23269,8 +23289,8 @@ class MarketAdvisorGUI(QMainWindow):
 
         sell_list = _auto_cycle.portfolio_sells_from_scored(assets, results, broker)
         raw_sell_n = sum(
-            1 for _row, _px, act, _at, _e in results
-            if "SELL" in str(act or "").upper()
+            1 for item in (results or [])
+            if "SELL" in str(_auto_cycle.unpack_score_result(item)[2] or "").upper()
         )
         sell_list, locked_dropped = _auto_cycle.drop_locked_portfolio_sells(sell_list, assets)
         if locked_dropped:

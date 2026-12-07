@@ -10,6 +10,17 @@ from collections import Counter
 from typing import Any, Iterable, Optional
 
 
+def unpack_score_result(row) -> tuple:
+    """Normalize score tuples: (row, price, action, asset_type, err[, ticker]).
+
+    1.45.6 tacked ticker onto opportunity results; callers must tolerate 5- or 6-tuples.
+    """
+    if not isinstance(row, (list, tuple)) or not row:
+        return 0, 0.0, "", "", None, None
+    parts = list(row) + [None] * 6
+    return parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+
+
 def count_buy_signals(results) -> int:
     """Count BUY actions in a scan score result list (excludes DO NOT BUY)."""
     return sum(
@@ -1622,10 +1633,15 @@ def portfolio_sells_from_scored(
 
     sells: list[dict] = []
     asset_list = list(assets or [])
-    for row, price, action, asset_type, _err in results or []:
-        if row >= len(asset_list):
+    for item in results or []:
+        row, price, action, asset_type, _err, _tick = unpack_score_result(item)
+        try:
+            ri = int(row)
+        except (TypeError, ValueError):
             continue
-        a = asset_list[row]
+        if ri >= len(asset_list):
+            continue
+        a = asset_list[ri]
         if not isinstance(a, dict):
             continue
         ticker = a.get("ticker") or ""

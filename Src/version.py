@@ -14,12 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.45.6"
+__version__ = "1.45.7"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Capital never shows fake no-BP when Idle says regime / cash is warm; "
-    "scanner scores paint by ticker so sort cannot mis-map BTC price onto XRP."
+    "CRYPTO scan+score unpack tolerates 6-tuple results (ticker); "
+    "fixes the 1.45.6 too-many-values loop that stalled radar."
 )
 
 
