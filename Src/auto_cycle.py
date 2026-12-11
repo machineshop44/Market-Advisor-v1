@@ -52,14 +52,77 @@ def filter_actionable_ranked(ranked, *, floor: float = -500.0) -> list:
 
 
 def format_top_ranked(candidates, *, top_n: int = 3) -> str:
-    """e.g. 'ETH(70*SI), BTC(65)' for activity-log rank trails."""
+    """e.g. 'ETH(70*SI), BTC(65*NC)' for activity-log rank trails."""
     parts = []
     for c in list(candidates or [])[: max(1, int(top_n))]:
         ticker = c.get("ticker") or "?"
         score = float(c.get("score") or 0.0)
-        si = "*SI" if c.get("scale_in") else ""
-        parts.append(f"{ticker}({score:.0f}{si})")
+        tags = ""
+        if c.get("scale_in"):
+            tags += "*SI"
+        if c.get("news_catalyst"):
+            tags += "*NC"
+        parts.append(f"{ticker}({score:.0f}{tags})")
     return ", ".join(parts)
+
+
+def advisor_packet_bullets(
+    *,
+    fee_ok: bool | None = None,
+    fee_why: str = "",
+    leftover_bp: float | None = None,
+    top_ticket: float | None = None,
+    alts: list | None = None,
+) -> list[str]:
+    """Three Desk Advisor bullets: fee go/no-go, leftover BP, sleeve alts."""
+    bullets: list[str] = []
+    if fee_ok is True:
+        bullets.append("Fee bar: go")
+    elif fee_ok is False:
+        why = str(fee_why or "below min edge").strip()
+        bullets.append(f"Fee bar: no-go — {why[:48]}")
+    else:
+        bullets.append("Fee bar: —")
+    try:
+        left = float(leftover_bp) if leftover_bp is not None else None
+        top = float(top_ticket) if top_ticket is not None else None
+    except (TypeError, ValueError):
+        left, top = None, None
+    if left is not None and top is not None:
+        bullets.append(f"Leftover BP after top ticket ~${top:.0f}: ${left:.0f}")
+    elif left is not None:
+        bullets.append(f"Leftover BP: ${left:.0f}")
+    else:
+        bullets.append("Leftover BP: —")
+    alt_bits = []
+    for a in list(alts or [])[:2]:
+        if isinstance(a, dict):
+            t = str(a.get("ticker") or "?").upper()
+            s = a.get("score")
+            alt_bits.append(f"{t}({float(s):.0f})" if s is not None else t)
+        else:
+            alt_bits.append(str(a))
+    bullets.append(
+        "Sleeve alts: " + (", ".join(alt_bits) if alt_bits else "none cleared")
+    )
+    return bullets
+
+
+def format_swing_session_strip(
+    *,
+    equity_session: str = "",
+    crypto_regime_blocked: bool = False,
+    sleeve_free_bp: float | None = None,
+) -> str:
+    """One-glance Swing Home strip: equities session | crypto regime | sleeve BP."""
+    sess = str(equity_session or "—").upper() or "—"
+    crypto = "regime blocked (on purpose)" if crypto_regime_blocked else "ok"
+    try:
+        bp = float(sleeve_free_bp) if sleeve_free_bp is not None else None
+    except (TypeError, ValueError):
+        bp = None
+    sleeve = f"${bp:.0f} free" if bp is not None else "—"
+    return f"Equities: {sess} | Crypto: {crypto} | Sleeve: {sleeve}"
 
 
 def format_ranked_for_book_note(

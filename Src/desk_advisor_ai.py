@@ -678,6 +678,30 @@ def local_analyze_proposal(proposal: dict, context: dict | None = None) -> dict:
     if reasons_ok:
         brief_parts.append(reasons_ok[0])
     brief_parts.append(f"Posture {posture}. Desk will auto-apply if safety rails OK.")
+    # B3 — three desk bullets: fee go/no-go, leftover BP, sleeve alts
+    bullets = []
+    try:
+        import auto_cycle as _ac
+        fee_ok = None
+        fee_why = ""
+        if dollars > 0 and score > 0:
+            fee_ok = score >= 55
+            fee_why = "" if fee_ok else f"score {score:.0f} thin vs fee bar"
+        leftover = max(0.0, float(bp or 0) - float(dollars or 0))
+        alts = []
+        for a in (ctx.get("sleeve_alts") or [])[:2]:
+            alts.append(a)
+        bullets = _ac.advisor_packet_bullets(
+            fee_ok=fee_ok,
+            fee_why=fee_why,
+            leftover_bp=leftover,
+            top_ticket=dollars,
+            alts=alts,
+        )
+        if bullets:
+            brief_parts.append(" | ".join(bullets))
+    except Exception:
+        bullets = []
     # Autopilot bar: ≥70 clear approve; 55–69 wait for cloud/human (was ≥55).
     if score >= 70:
         verdict = VERDICT_APPROVE
@@ -685,18 +709,20 @@ def local_analyze_proposal(proposal: dict, context: dict | None = None) -> dict:
         verdict = VERDICT_WAIT
     else:
         verdict = VERDICT_WAIT
+    detail_bits = list(reasons_ok) if reasons_ok else []
+    if bullets:
+        detail_bits.extend(bullets)
+    if not detail_bits:
+        detail_bits.append(
+            f"Score {score:.0f} needs ≥70 for local auto-approve"
+            if score < 70
+            else "No hard blockers from local rules."
+        )
     return _with_retry_after(
         {
             "verdict": verdict,
             "brief": " ".join(brief_parts)[:420],
-            "detail": (
-                "; ".join(reasons_ok)
-                or (
-                    f"Score {score:.0f} needs ≥70 for local auto-approve"
-                    if score < 70
-                    else "No hard blockers from local rules."
-                )
-            ),
+            "detail": "; ".join(detail_bits),
             "source": "local",
             "ok": True,
             "retry_after_min": default_retry_after_min(

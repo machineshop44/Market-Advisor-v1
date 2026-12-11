@@ -73,11 +73,11 @@ def build_trader_context(
 
     if regime_equity_ok is None and supports_equities:
         regime_equity_ok, regime_equity_reason = entry_regime_ok(
-            is_crypto=False, posture=posture,
+            is_crypto=False, posture=posture, settings=s,
         )
     if regime_crypto_ok is None and supports_crypto:
         regime_crypto_ok, regime_crypto_reason = entry_regime_ok(
-            is_crypto=True, posture=posture,
+            is_crypto=True, posture=posture, settings=s,
         )
 
     engines = {

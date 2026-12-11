@@ -14,12 +14,13 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.45.7"
+__version__ = "1.46.0"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "CRYPTO scan+score unpack tolerates 6-tuple results (ticker); "
-    "fixes the 1.45.6 too-many-values loop that stalled radar."
+    "Phases B–D′: catalyst tape confirm + Advisor fee/BP/alts bullets; "
+    "washout reclaim (Swing, off); scanner CTA hierarchy; Reports chips; "
+    "AT ON green ≠ HALT; session strip; Settings label cleanup."
 )
 
 

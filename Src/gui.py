@@ -283,6 +283,9 @@ def load_settings():
         "news_radar_max": 5,
         "news_catalyst_advisor_enabled": True,
         "news_catalyst_max_per_day": 2,
+        "news_catalyst_tape_confirm": True,
+        "washout_reclaim_enabled": False,
+        "washout_reclaim_4h_pct": 1.0,
         "income_holds_enabled": True,
         "income_hold_symbols": "PSX,SCHD,VYM,DGRO,VIG,VGT,XLK,QQQ,SMH",
         "advisor_working_repropose_sec": 1800,
@@ -2009,7 +2012,7 @@ class MarketAdvisorGUI(QMainWindow):
         if hasattr(self, "auto_trade_btn"):
             active = any(self.auto_trade_enabled.values()) if hasattr(self, "auto_trade_enabled") else False
             self.auto_trade_btn.setStyleSheet(
-                top_bar_btn_style(UI_DANGER) if active else top_bar_btn_style("#424242")
+                top_bar_btn_style(UI_SUCCESS) if active else top_bar_btn_style("#424242")
             )
             if hasattr(self, "at_status_lbl"):
                 self._reset_autotrader_banner_style()
@@ -2029,8 +2032,7 @@ class MarketAdvisorGUI(QMainWindow):
             elif lbl.objectName() == "settingsHint":
                 lbl.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
             elif lbl.objectName() == "settingsVersion":
-                note = f"  ·  {VERSION_NOTE}" if VERSION_NOTE else ""
-                lbl.setText(f"{display_name()}{note}")
+                lbl.setText(display_name())
                 lbl.setStyleSheet(
                     f"color: #6B7280; font-size: {ui_px(12)}px; margin-top: {ui_px(18)}px;"
                 )
@@ -6428,6 +6430,31 @@ class MarketAdvisorGUI(QMainWindow):
                     f"font-size: {ui_px(11)}px; font-weight: 600; "
                     f"padding: {ui_px(2)}px {ui_px(8)}px;"
                 )
+        strip = getattr(self, "home_session_strip", None)
+        if strip is not None:
+            crypto_blocked = False
+            sleeve_bp = None
+            for name, ctx in (ctx_map or {}).items():
+                if not isinstance(ctx, dict):
+                    continue
+                if ctx.get("regime_blocks_entry") or any(
+                    isinstance(b, dict) and b.get("code") == "regime_crypto"
+                    for b in (ctx.get("blockers") or [])
+                ):
+                    crypto_blocked = True
+                try:
+                    bp_c = float(ctx.get("buying_power") or ctx.get("deployable_bp") or 0)
+                except (TypeError, ValueError):
+                    bp_c = 0.0
+                if bp_c > 0:
+                    sleeve_bp = (sleeve_bp or 0.0) + bp_c
+            strip.setText(
+                _auto_cycle.format_swing_session_strip(
+                    equity_session=sess_lbl,
+                    crypto_regime_blocked=crypto_blocked,
+                    sleeve_free_bp=sleeve_bp,
+                )[:72]
+            )
 
     def _set_home_coach_line(self, message: str):
         if hasattr(self, "home_coach_lbl"):
@@ -8977,11 +9004,13 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_ach_chip = QLabel("ACH: —")
         self.home_idle_chip = QLabel("Idle: —")
         self.home_sleeve_chip = QLabel("Sleeve: —")
+        self.home_session_strip = QLabel("Equities: — | Crypto: — | Sleeve: —")
         for chip in (
             self.home_dd_chip, self.home_loss_chip, self.home_regime_chip, self.home_stops_chip,
             self.home_overnight_chip, self.home_shadow_chip, self.home_fill_chip,
             self.home_pnl_chip, self.home_frac_chip, self.home_locked_chip,
             self.home_ach_chip, self.home_idle_chip, self.home_sleeve_chip,
+            self.home_session_strip,
         ):
             chip.setStyleSheet(
                 f"font-size: {ui_px(11)}px; font-weight: 600; padding: {ui_px(2)}px {ui_px(8)}px;"
@@ -8995,6 +9024,9 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.home_sleeve_chip.setToolTip(
             "Sleeve fill coach — ≥2 cleared names leaving free BP (rails unchanged)."
+        )
+        self.home_session_strip.setToolTip(
+            "Swing session strip — equities session · crypto regime · free sleeve BP."
         )
         self.home_repair_stops_btn = QPushButton("Repair stops")
         self.home_repair_stops_btn.setObjectName("repairStopsBtn")
@@ -9684,6 +9716,39 @@ class MarketAdvisorGUI(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Export failed", str(e))
 
+    def _wire_scanner_action_bar(self, layout, table, *, scan_label, scan_fn, exec_label):
+        """One primary Scan; Score secondary; Execute demoted until rows exist."""
+        bar = QHBoxLayout()
+        scan_btn = QPushButton(scan_label)
+        scan_btn.setProperty("uiBtnKind", "success")
+        scan_btn.setStyleSheet(action_btn_style("success"))
+        scan_btn.clicked.connect(lambda: self.manual_scan_table(table, scan_fn))
+        bar.addWidget(scan_btn, 2)
+        score_btn = QPushButton("Score selected")
+        score_btn.setProperty("uiBtnKind", "primary")
+        score_btn.setStyleSheet(action_btn_style("primary"))
+        score_btn.clicked.connect(lambda: self._manual_score_table(table))
+        bar.addWidget(score_btn, 1)
+        exec_btn = QPushButton(exec_label)
+        exec_btn.setProperty("uiBtnKind", "danger")
+        exec_btn.setStyleSheet(action_btn_style("danger"))
+        exec_btn.setEnabled(False)
+        exec_btn.setToolTip("Enabled after a scan fills the table with selected rows.")
+        exec_btn.clicked.connect(lambda: self.execute_scanner_trades(table, auto_mode=False))
+        bar.addWidget(exec_btn, 1)
+        layout.addLayout(bar)
+
+        def _sync_exec():
+            try:
+                exec_btn.setEnabled(table.rowCount() > 0)
+            except Exception:
+                pass
+
+        table.model().rowsInserted.connect(lambda *_: _sync_exec())
+        table.model().rowsRemoved.connect(lambda *_: _sync_exec())
+        table.model().modelReset.connect(_sync_exec)
+        return exec_btn
+
     def build_crypto_screen(self):
         tab = QWidget()
         layout = QVBoxLayout()
@@ -9709,24 +9774,12 @@ class MarketAdvisorGUI(QMainWindow):
         self.crypto_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         polish_table(self.crypto_table)
         layout.addWidget(self.crypto_table)
-        
-        scan_btn = QPushButton("Manual Scan: Crypto")
-        scan_btn.setProperty("uiBtnKind", "success")
-        scan_btn.setStyleSheet(action_btn_style("success"))
-        scan_btn.clicked.connect(lambda: self.manual_scan_table(self.crypto_table, self._bg_scan_crypto))
-        layout.addWidget(scan_btn)
-
-        score_btn = QPushButton("Run Scoring (Selected Only)")
-        score_btn.setProperty("uiBtnKind", "primary")
-        score_btn.setStyleSheet(action_btn_style("primary"))
-        score_btn.clicked.connect(lambda: self._manual_score_table(self.crypto_table))
-        layout.addWidget(score_btn)
-
-        execute_btn = QPushButton("Execute Crypto Trades (Selected Only)")
-        execute_btn.setProperty("uiBtnKind", "danger")
-        execute_btn.setStyleSheet(action_btn_style("danger"))
-        execute_btn.clicked.connect(lambda: self.execute_scanner_trades(self.crypto_table, auto_mode=False))
-        layout.addWidget(execute_btn)
+        self._wire_scanner_action_bar(
+            layout, self.crypto_table,
+            scan_label="Scan Crypto",
+            scan_fn=self._bg_scan_crypto,
+            exec_label="Execute selected",
+        )
         
         tab.setLayout(layout)
         return tab  # nested under Scanners
@@ -9756,24 +9809,12 @@ class MarketAdvisorGUI(QMainWindow):
         self.penny_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         polish_table(self.penny_table)
         layout.addWidget(self.penny_table)
-        
-        scan_btn = QPushButton("Manual Scan: Breakouts")
-        scan_btn.setProperty("uiBtnKind", "success")
-        scan_btn.setStyleSheet(action_btn_style("success"))
-        scan_btn.clicked.connect(lambda: self.manual_scan_table(self.penny_table, self._bg_scan_penny))
-        layout.addWidget(scan_btn)
-
-        score_btn = QPushButton("Run Scoring (Selected Only)")
-        score_btn.setProperty("uiBtnKind", "primary")
-        score_btn.setStyleSheet(action_btn_style("primary"))
-        score_btn.clicked.connect(lambda: self._manual_score_table(self.penny_table))
-        layout.addWidget(score_btn)
-
-        execute_btn = QPushButton("Execute Breakout Trades (Selected Only)")
-        execute_btn.setProperty("uiBtnKind", "danger")
-        execute_btn.setStyleSheet(action_btn_style("danger"))
-        execute_btn.clicked.connect(lambda: self.execute_scanner_trades(self.penny_table, auto_mode=False))
-        layout.addWidget(execute_btn)
+        self._wire_scanner_action_bar(
+            layout, self.penny_table,
+            scan_label="Scan Breakouts",
+            scan_fn=self._bg_scan_penny,
+            exec_label="Execute selected",
+        )
         
         tab.setLayout(layout)
         return tab  # nested under Scanners
@@ -9786,6 +9827,13 @@ class MarketAdvisorGUI(QMainWindow):
         header.setObjectName("sectionHeader")
         header.setStyleSheet(section_header_style())
         layout.addWidget(header)
+        core_hint = QLabel(
+            "Often unaffordable under ~$200 BP — prefer Breakouts on small books."
+        )
+        core_hint.setObjectName("settingsHint")
+        core_hint.setWordWrap(True)
+        core_hint.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
+        layout.addWidget(core_hint)
 
         select_bar = QHBoxLayout()
         select_all_btn = QPushButton("Select All")
@@ -9803,24 +9851,12 @@ class MarketAdvisorGUI(QMainWindow):
         self.core_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         polish_table(self.core_table)
         layout.addWidget(self.core_table)
-        
-        scan_btn = QPushButton("Manual Scan: Core ETFs")
-        scan_btn.setProperty("uiBtnKind", "success")
-        scan_btn.setStyleSheet(action_btn_style("success"))
-        scan_btn.clicked.connect(lambda: self.manual_scan_table(self.core_table, self._bg_scan_core))
-        layout.addWidget(scan_btn)
-
-        score_btn = QPushButton("Run Scoring (Selected Only)")
-        score_btn.setProperty("uiBtnKind", "primary")
-        score_btn.setStyleSheet(action_btn_style("primary"))
-        score_btn.clicked.connect(lambda: self._manual_score_table(self.core_table))
-        layout.addWidget(score_btn)
-
-        execute_btn = QPushButton("Execute Core Trades (Selected Only)")
-        execute_btn.setProperty("uiBtnKind", "danger")
-        execute_btn.setStyleSheet(action_btn_style("danger"))
-        execute_btn.clicked.connect(lambda: self.execute_scanner_trades(self.core_table, auto_mode=False))
-        layout.addWidget(execute_btn)
+        self._wire_scanner_action_bar(
+            layout, self.core_table,
+            scan_label="Scan Core",
+            scan_fn=self._bg_scan_core,
+            exec_label="Execute selected",
+        )
         
         tab.setLayout(layout)
         return tab  # nested under Scanners
@@ -10489,6 +10525,19 @@ class MarketAdvisorGUI(QMainWindow):
         )
         layout.addWidget(self.reports_et_honesty_lbl)
 
+        chip_host = QHBoxLayout()
+        self.reports_net_chip = QLabel("Net: —")
+        self.reports_fee_chip = QLabel("Fee drag: —")
+        self.reports_win_chip = QLabel("Win net: —")
+        for ch in (self.reports_net_chip, self.reports_fee_chip, self.reports_win_chip):
+            ch.setStyleSheet(
+                f"font-size: {ui_px(13)}px; font-weight: 700; color: {tc['text']}; "
+                f"padding: {ui_px(4)}px {ui_px(10)}px;"
+            )
+            chip_host.addWidget(ch)
+        chip_host.addStretch(1)
+        layout.addLayout(chip_host)
+
         self.reports_summary_lbl = QLabel("—")
         self.reports_summary_lbl.setWordWrap(True)
         self.reports_summary_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -10949,6 +10998,22 @@ class MarketAdvisorGUI(QMainWindow):
 
         if hasattr(self, "reports_summary_lbl"):
             self.reports_summary_lbl.setText(payload.get("summary_text") or "—")
+        summ = payload.get("summary") or payload.get("last_reports_summary") or {}
+        try:
+            net = float(summ.get("net_after_fees") or 0.0)
+            drag = float(summ.get("fee_drag_pct") or 0.0)
+            nwr = summ.get("net_win_rate")
+            closed = int(summ.get("net_wins") or 0) + int(summ.get("net_losses") or 0)
+            wr = f"{float(nwr)*100:.0f}%" if nwr is not None and closed > 0 else "—"
+            if hasattr(self, "reports_net_chip"):
+                sign = "+" if net >= 0 else ""
+                self.reports_net_chip.setText(f"Net: {sign}{format_currency(net)}")
+            if hasattr(self, "reports_fee_chip"):
+                self.reports_fee_chip.setText(f"Fee drag: {drag:.1f}%")
+            if hasattr(self, "reports_win_chip"):
+                self.reports_win_chip.setText(f"Win net: {wr}")
+        except Exception:
+            pass
 
         if hasattr(self, "reports_et_honesty_lbl"):
             try:
@@ -11168,6 +11233,18 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.desk_mode_gate_lbl.setVisible(False)
         desk_outer.addWidget(self.desk_mode_gate_lbl)
+        self.washout_reclaim_chk = QCheckBox(
+            "Washout reclaim (Swing crypto only — off by default)"
+        )
+        self.washout_reclaim_chk.setChecked(
+            bool(self.settings.get("washout_reclaim_enabled", False))
+        )
+        self.washout_reclaim_chk.setToolTip(
+            "When BTC is still ≤−8% over 10d but 4h reclaim clears the washout floor, "
+            "temporarily allow crypto entries bounce-block would deny. Still fee-barred, "
+            "sized, and midnight–6 blocked. Never blends into Intraday. Paper/shadow first."
+        )
+        desk_outer.addWidget(self.washout_reclaim_chk)
         desk_group.setLayout(desk_outer)
         layout.addWidget(desk_group)
         self._refresh_desk_mode_settings_tip()
@@ -11335,7 +11412,7 @@ class MarketAdvisorGUI(QMainWindow):
         adv_toggle_row.addWidget(self.advisor_settings_btn)
         layout.addLayout(adv_toggle_row)
 
-        self.advisor_settings_group = QGroupBox("Desk Advisor & remote API")
+        self.advisor_settings_group = QGroupBox("Desk Advisor")
         self.advisor_settings_group.setVisible(False)
         advisor_outer = QVBoxLayout()
         advisor_outer.setSpacing(ui_px(6))
@@ -11793,8 +11870,8 @@ class MarketAdvisorGUI(QMainWindow):
         advisor_outer.addLayout(remote_row)
 
         api_hint = QLabel(
-            "Remote API: /api/status · /api/agent/snags · /api/agent/digest · "
-            "/api/advisor/approve · /api/halt"
+            "Companion API (web monitor): /api/status · /api/agent/snags · "
+            "/api/agent/digest · /api/advisor/approve · /api/halt"
         )
         api_hint.setObjectName("settingsHint")
         api_hint.setWordWrap(True)
@@ -12029,6 +12106,12 @@ class MarketAdvisorGUI(QMainWindow):
         sbp_row.addStretch()
         form_layout.addLayout(sbp_row)
 
+        alloc_hdr = QLabel("Allocation & sizing")
+        alloc_hdr.setStyleSheet(
+            f"color: #aaa; font-size: {ui_px(11)}px; font-weight: 600; margin-top: {ui_px(6)}px;"
+        )
+        form_layout.addWidget(alloc_hdr)
+
         alloc_box = QHBoxLayout()
         alloc_box.addWidget(QLabel("Stock/ETF Allocation % (baseline floor):"))
         self.alloc_stock_spin = QDoubleSpinBox()
@@ -12115,6 +12198,12 @@ class MarketAdvisorGUI(QMainWindow):
         conv_box.addWidget(self.conviction_mult_spin)
         conv_box.addStretch()
         form_layout.addLayout(conv_box)
+
+        dd_hdr = QLabel("Day / peak drawdown pauses")
+        dd_hdr.setStyleSheet(
+            f"color: #aaa; font-size: {ui_px(11)}px; font-weight: 600; margin-top: {ui_px(6)}px;"
+        )
+        form_layout.addWidget(dd_hdr)
 
         dd_box = QHBoxLayout()
         dd_box.addWidget(QLabel("Day drawdown pause %:"))
@@ -12569,12 +12658,10 @@ class MarketAdvisorGUI(QMainWindow):
         save_settings_btn.clicked.connect(self.save_custom_settings)
         layout.addWidget(save_settings_btn)
 
-        ver_lbl = QLabel(
-            f"{display_name()}"
-            + (f"  ·  {VERSION_NOTE}" if VERSION_NOTE else "")
-        )
+        ver_lbl = QLabel(display_name())
         ver_lbl.setObjectName("settingsVersion")
         ver_lbl.setWordWrap(True)
+        ver_lbl.setToolTip(VERSION_NOTE or "")
         ver_lbl.setStyleSheet(
             f"color: #6B7280; font-size: {ui_px(12)}px; margin-top: {ui_px(18)}px;"
         )
@@ -12986,6 +13073,16 @@ class MarketAdvisorGUI(QMainWindow):
     def _apply_companion_monitor_settings(self):
         """Apply Companion dialog fields only, save, and restart the web monitor."""
         if not hasattr(self, "monitor_enabled_chk"):
+            return
+        reply = QMessageBox.question(
+            self,
+            "Restart web monitor?",
+            "Save companion settings and restart the web monitor now?\n"
+            "Phone sessions reconnect after the bind comes back up.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
             return
         self.settings["monitor_enabled"] = self.monitor_enabled_chk.isChecked()
         self.settings["monitor_port"] = int(self.monitor_port_spin.value())
@@ -14052,7 +14149,7 @@ class MarketAdvisorGUI(QMainWindow):
             self.halt_all_btn.setVisible(bool(active))
         if active:
             self.auto_trade_btn.setText("Auto-Trader: ON")
-            self.auto_trade_btn.setStyleSheet(top_bar_btn_style(UI_DANGER))
+            self.auto_trade_btn.setStyleSheet(top_bar_btn_style(UI_SUCCESS))
             self.at_status_frame.setVisible(True)
             warn_brokers = []
             for name in active:
@@ -21263,7 +21360,7 @@ class MarketAdvisorGUI(QMainWindow):
                 allow_regime_override = True
             regime_ok, regime_why = entry_regime_ok(
                 is_crypto=is_crypto, posture=posture, allow_when_blocked=allow_regime_override,
-                ticker=ticker,
+                ticker=ticker, settings=self.settings,
             )
             if not regime_ok:
                 why = regime_why or "regime blocked"
@@ -24294,6 +24391,25 @@ class MarketAdvisorGUI(QMainWindow):
                 px = 0.0
             if px <= 0:
                 continue
+            # B2 tape confirm — skip catalyst when SPY soft regime is clearly falling (RTH).
+            if bool(self.settings.get("news_catalyst_tape_confirm", True)):
+                try:
+                    from scoring import entry_regime_ok, posture_for_broker
+                    tok, tw = entry_regime_ok(
+                        is_crypto=False,
+                        posture=posture_for_broker(broker_name, self.settings, equity=equity),
+                        ticker=sym,
+                        settings=self.settings,
+                    )
+                    if not tok:
+                        self._throttled_log(
+                            f"news_catalyst:tape_{sym}",
+                            f"[NEWS CATALYST] Skip {sym} — tape confirm: {tw}",
+                            cooldown_sec=1800,
+                        )
+                        continue
+                except Exception:
+                    pass
             try:
                 from scoring import buy_candidate_affordable
                 ok_af, why_af = buy_candidate_affordable(
@@ -25039,6 +25155,10 @@ class MarketAdvisorGUI(QMainWindow):
                 self._refresh_desk_mode_settings_tip()
             except Exception:
                 pass
+        if hasattr(self, "washout_reclaim_chk"):
+            self.settings["washout_reclaim_enabled"] = bool(
+                self.washout_reclaim_chk.isChecked()
+            )
         if hasattr(self, "et_hold_winners_chk"):
             self.settings["et_eod_flatten_mode"] = (
                 "smart" if self.et_hold_winners_chk.isChecked() else "all"

@@ -777,6 +777,43 @@ def crypto_downtrend_bounce_block(snapshot_fn=None):
     return True, ""
 
 
+def crypto_washout_reclaim_window(
+    settings=None,
+    *,
+    desk_mode: str = "swing",
+    snapshot_fn=None,
+) -> tuple[bool, str]:
+    """Opt-in Swing-only reclaim: allow crypto the bounce block still denies.
+
+    Default OFF. Requires BTC 10d ≤ −8% and 4h reclaim ≥ washout_reclaim_4h_pct
+    (default 1.0%) but still below the hard +2% turn. Fee / midnight–6 still apply.
+    """
+    s = settings or {}
+    if not bool(s.get("washout_reclaim_enabled", False)):
+        return False, ""
+    if str(desk_mode or "swing").lower() == "intraday":
+        return False, ""
+    snap = (snapshot_fn or btc_swing_snapshot)()
+    if not snap:
+        return False, ""
+    try:
+        ret_10d, ret_4h = float(snap[0]), float(snap[1])
+    except (TypeError, ValueError):
+        return False, ""
+    try:
+        need = float(s.get("washout_reclaim_4h_pct", 1.0) or 1.0) / 100.0
+    except (TypeError, ValueError):
+        need = 0.01
+    if ret_10d > CRYPTO_DOWNTREND_LOOKBACK:
+        return False, ""
+    if ret_4h < need or ret_4h >= CRYPTO_TURN_4H:
+        return False, ""
+    return True, (
+        f"Reclaim window (BTC {ret_10d*100:+.1f}% 10d, "
+        f"4h {ret_4h*100:+.1f}% ≥ {need*100:.1f}%)"
+    )
+
+
 def tape_context_note():
     """One line for the advisor. Empty when the tape cannot be read."""
     parts = []
@@ -847,7 +884,14 @@ def spy_soft_regime_ok(snapshot_fn=None, futures_fn=None):
     return False, reason
 
 
-def entry_regime_ok(is_crypto=False, posture=None, *, allow_when_blocked=False, ticker=None):
+def entry_regime_ok(
+    is_crypto=False,
+    posture=None,
+    *,
+    allow_when_blocked=False,
+    ticker=None,
+    settings=None,
+):
     """
     Hard gate for NEW entries (scan + execute). Matches evaluate_* posture rules:
       - Equities: SPY soft regime (clearly-falling only) unless ticker is a
@@ -867,7 +911,18 @@ def entry_regime_ok(is_crypto=False, posture=None, *, allow_when_blocked=False, 
             return False, tw
         bok, bw = crypto_downtrend_bounce_block()
         if not bok:
-            return False, bw
+            # Opt-in Swing reclaim may open a temporary window; still fee-gated upstream.
+            try:
+                import desk_mode as _dm
+                mode = _dm.normalize_mode(settings) if settings else "swing"
+            except Exception:
+                mode = str((settings or {}).get("desk_mode") or "swing")
+            rok, rwhy = crypto_washout_reclaim_window(
+                settings, desk_mode=mode,
+            )
+            if not rok:
+                return False, bw
+            return True, rwhy or "reclaim window"
         if not crypto_regime_required(posture):
             return True, ""
     elif not equity_regime_required(posture):
@@ -4922,13 +4977,12 @@ def evaluate_crypto_opportunity(
     current_price = float(live_price) if live_price and live_price > 0 else fetch_current_price(yf_sym)
     if current_price <= 0: return "DO NOT BUY (Awaiting Price)"
 
-    # Turbulence pause (all postures) + Safer/Balanced BTC regime gate
-    tok, turbulence_why = crypto_turbulence_ok()
-    if not tok:
-        return turbulence_why
-    if crypto_regime_required(posture):
-        ok, reason = market_regime_ok(is_crypto=True)
-        if not ok: return reason
+    # Turbulence + bounce/reclaim + Safer/Balanced BTC regime (same as execute path)
+    ok, reason = entry_regime_ok(
+        is_crypto=True, posture=posture, ticker=base, settings=None,
+    )
+    if not ok:
+        return reason
 
     allowed, reason = _check_hysteresis(base, current_price, is_crypto=True, broker_id=broker_id)
     if not allowed: return reason
@@ -5340,7 +5394,7 @@ def evaluate_opportunity(
     if current_price <= 0: return "DO NOT BUY (Awaiting Price)"
 
     ok, reason = entry_regime_ok(
-        is_crypto=False, posture=posture, ticker=ticker,
+        is_crypto=False, posture=posture, ticker=ticker, settings=None,
     )
     if not ok:
         return reason
