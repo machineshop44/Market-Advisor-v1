@@ -188,8 +188,9 @@ def noisy_note_key(note) -> str | None:
 def sell_fail_ttl_for_status(status, *, default_ttl=1800) -> int:
     """Backoff length by fail class — session-stale should not park a sell for 30m."""
     low = str(status or "").lower()
-    if "hold not released" in low:
-        return 2 * 60
+    # Unsettled Coinbase hold: retry on the next short pulse, do not park the exit.
+    if "hold not released" in low or "unsettled hold" in low or "exit blocked" in low:
+        return 20
     # A working sell already reserved the shares (AMC 10/28: pending, then
     # "not enough shares" every minute for ~21h).
     if "not enough shares" in low:
@@ -425,9 +426,13 @@ def record_sell_fail_backoff(store, broker, ticker, status, *, now=None, ttl_sec
         return True, None
     ts_now = float(now if now is not None else time.time())
     store[key] = {"reason": reason, "ts": ts_now, "ttl_sec": int(use_ttl), "hits": 1}
+    if int(use_ttl) < 60:
+        window = f"~{int(use_ttl)}s"
+    else:
+        window = f"~{int(use_ttl) // 60}m"
     note = (
         f"[{broker}] Sell FAIL [{ticker}]: {reason} — backing off retries "
-        f"(~{int(use_ttl) // 60}m TTL or until reason changes)"
+        f"({window} TTL or until reason changes)"
     )
     return False, note
 

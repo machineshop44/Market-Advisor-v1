@@ -2763,6 +2763,69 @@ class CoinbaseAdapter(BaseBroker):
             pass
         return 0.0
 
+    def _mark_exit_blocked(self, ticker, message):
+        blocked = getattr(self, "exit_blocked", None)
+        if not isinstance(blocked, dict):
+            blocked = {}
+            self.exit_blocked = blocked
+        key = str(ticker or "").replace("-USD", "").upper()
+        if message:
+            blocked[key] = str(message)
+        else:
+            blocked.pop(key, None)
+
+    def release_base_for_exit(
+        self,
+        ticker,
+        want,
+        *,
+        sleep_fn=None,
+        clock=None,
+        wait_sec=15.0,
+        sweep_wait_sec=12.0,
+    ):
+        """Poll available vs held, then cancel orphan sells once and poll again.
+
+        Returns (available, swept_count, released). Does not place a sell.
+        A just-filled buy or protective stop can keep coins on hold (AERO 10/4).
+        """
+        sleep_fn = sleep_fn or time.sleep
+        clock = clock or time.monotonic
+        clean = str(ticker).replace("-USD", "").upper()
+        try:
+            need = float(want or 0.0)
+        except (TypeError, ValueError):
+            need = 0.0
+
+        def _released(avail):
+            if need <= 0:
+                return True
+            try:
+                return float(avail) >= need * 0.95
+            except (TypeError, ValueError):
+                return False
+
+        avail = self._available_base_qty(clean)
+        if _released(avail):
+            return avail, 0, True
+        deadline = clock() + float(wait_sec)
+        delay = 0.8
+        while not _released(avail) and clock() < deadline:
+            sleep_fn(delay)
+            avail = max(float(avail or 0.0), float(self._available_base_qty(clean) or 0.0))
+            delay = min(2.0, delay * 1.4)
+        swept = 0
+        if not _released(avail):
+            try:
+                swept = int(self.cancel_open_sells(clean) or 0)
+            except Exception:
+                swept = 0
+            deadline = clock() + float(sweep_wait_sec)
+            while not _released(avail) and clock() < deadline:
+                sleep_fn(1.5)
+                avail = max(float(avail or 0.0), float(self._available_base_qty(clean) or 0.0))
+        return avail, swept, _released(avail)
+
     def place_sell_order(self, ticker, asset_type, price, shares_val, offset_pct, use_ext_hours,
                          market_hours="regular_hours", allow_fractional=True, sell_all=False):
         if not self.is_connected:
@@ -2780,33 +2843,23 @@ class CoinbaseAdapter(BaseBroker):
                     want = float(shares_val or 0.0)
                 except (TypeError, ValueError):
                     want = 0.0
-                avail = self._available_base_qty(clean)
-                # A just-cancelled protective stop keeps its coins on hold for a while —
-                # BCH 10/1 needed ~9s; a 4s wait looped cancel→fail→re-attach for 65m.
-                deadline = time.time() + 15.0
-                delay = 0.8
-                while want > 0 and avail < want * 0.95 and time.time() < deadline:
-                    time.sleep(delay)
-                    avail = max(avail, self._available_base_qty(clean))
-                    delay = min(2.0, delay * 1.4)
-                if want > 0 and avail < want * 0.95:
-                    # Still held: an untracked stop (AERO 10/4 orphan) owns the coins.
-                    swept = self.cancel_open_sells(clean)
-                    if swept:
-                        print(f"Coinbase: cancelled {swept} orphan open sell(s) on {clean}")
-                        deadline = time.time() + 12.0
-                        while avail < want * 0.95 and time.time() < deadline:
-                            time.sleep(1.5)
-                            avail = max(avail, self._available_base_qty(clean))
-                if want > 0 and avail < want * 0.95:
+                # Protective stop / fresh fill keeps coins on hold. Poll, cancel the
+                # holding sell once, poll again, then sell whatever is available.
+                avail, swept, released = self.release_base_for_exit(clean, want)
+                if swept:
+                    print(f"Coinbase: cancelled {swept} orphan open sell(s) on {clean}")
+                if want > 0 and not released:
                     avail_dust, _ = self.position_is_dust(clean, avail, price, asset_type)
                     want_dust, _ = self.position_is_dust(clean, want, price, asset_type)
                     if avail_dust and not want_dust:
+                        self._mark_exit_blocked(clean, "exit blocked: unsettled hold")
                         return (
-                            f"Fail: Coinbase hold not released (available {avail:g} < "
-                            f"position {want:g}) — retry shortly",
+                            f"Fail: exit blocked: unsettled hold "
+                            f"(available {avail:g} < position {want:g}) — retry shortly",
                             None,
                         )
+                if released or avail > 0:
+                    self._mark_exit_blocked(clean, "")
                 if avail > 0:
                     shares_val = avail
 

@@ -196,6 +196,80 @@ def prefer_taxable_account(accounts):
     return pool[0]
 
 
+STALE_ACCOUNT_NOTE = "saved account not on this login — pick account"
+
+
+def _is_invalid_account_error(err) -> bool:
+    text = str(err or "")
+    low = text.lower()
+    return "7001" in text or "invalid account" in low
+
+
+def account_id_keys(accounts) -> list[str]:
+    """Ordered unique accountIdKey values from a list_accounts() payload."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for acc in accounts or []:
+        if not isinstance(acc, dict):
+            continue
+        key = str(acc.get("accountIdKey") or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def resolve_account_id_key(accounts, selected=None) -> tuple[str, bool, str]:
+    """Pick a key that is actually on this login.
+
+    Returns (key, discarded_stale, note). A saved key missing from
+    list_accounts() is cleared; fallback is prefer_taxable_account().
+    Never returns a key that is not in the returned set.
+    """
+    members = set(account_id_keys(accounts))
+    selected = str(selected or "").strip()
+    if selected and selected in members:
+        return selected, False, ""
+    pref = prefer_taxable_account(accounts)
+    fallback = str((pref or {}).get("accountIdKey") or "").strip()
+    discarded = bool(selected)
+    if not fallback or fallback not in members:
+        note = STALE_ACCOUNT_NOTE if discarded else "No brokerage account found on this E*TRADE login"
+        return "", discarded, note
+    if discarded:
+        return fallback, True, STALE_ACCOUNT_NOTE
+    return fallback, False, ""
+
+
+def combo_account_rows(choices, saved="") -> tuple[list[tuple[str, str]], int, bool]:
+    """Account picker rows. Do not keep a dangling Saved·key after a live list loads.
+
+    choices: (accountIdKey, label, is_ira).
+    Returns (rows of (label, key), selected index, dropped_stale_saved).
+    """
+    saved = str(saved or "").strip()
+    rows: list[tuple[str, str]] = []
+    live: set[str] = set()
+    for key, label, _is_ira in choices or []:
+        k = str(key or "").strip()
+        rows.append((str(label or k or "Account"), k))
+        if k:
+            live.add(k)
+    dropped = False
+    if not rows and saved:
+        rows.append((f"Saved · {saved}", saved))
+    elif rows and saved and saved not in live:
+        dropped = True
+        saved = ""
+    sel = 0
+    if saved:
+        for i, (_label, k) in enumerate(rows):
+            if k == saved:
+                sel = i
+                break
+    return rows, sel, dropped
+
+
 class ETradeAdapter(BaseBroker):
     """Equities/ETFs via E*TRADE Developer Platform."""
 
@@ -216,6 +290,8 @@ class ETradeAdapter(BaseBroker):
         self.environment = "sandbox"
         self.account_id_key = None
         self.accounts = []
+        self.account_discarded_stale = False
+        self.account_pick_note = ""
         self.token_expires_at = None
         self.live_trading_enabled = False
         self.consumer_key = ""
@@ -338,17 +414,17 @@ class ETradeAdapter(BaseBroker):
             if not self.accounts:
                 self.accounts = self.client.list_accounts()
 
-            selected = credentials.get("account_id_key")
-            if selected:
-                self.account_id_key = selected
-            else:
-                pref = prefer_taxable_account(self.accounts)
-                self.account_id_key = (pref or {}).get("accountIdKey")
+            key, discarded, note = resolve_account_id_key(
+                self.accounts, credentials.get("account_id_key"),
+            )
+            self.account_discarded_stale = bool(discarded)
+            self.account_pick_note = note if discarded else ""
+            if not key:
+                self.account_id_key = None
+                return False, note or "No brokerage account found on this E*TRADE login"
+            self.account_id_key = key
 
-            if not self.account_id_key:
-                return False, "No brokerage account found on this E*TRADE login"
-
-            # Final probe
+            # Probe only a key that list_accounts() just returned.
             self.client.get_balance(self.account_id_key)
             self.is_connected = True
             store_etrade_secret("access_token", env, self.client.access_token)
@@ -383,12 +459,18 @@ class ETradeAdapter(BaseBroker):
             return False, "Not connected"
         env = self.environment
 
+        def _probe_balance():
+            ready, note = self._ensure_member_account()
+            if not ready:
+                raise ETradeAPIError(note or STALE_ACCOUNT_NOTE)
+            self.client.get_balance(self.account_id_key)
+
         def _renew_and_probe():
             self.client.renew_access_token()
             store_etrade_secret("access_token", env, self.client.access_token)
             store_etrade_secret("access_token_secret", env, self.client.access_token_secret)
             self.token_expires_at = midnight_et_epoch()
-            self.client.get_balance(self.account_id_key)
+            _probe_balance()
             return True, "renewed"
 
         expired = bool(self.token_expires_at and time.time() > float(self.token_expires_at))
@@ -399,9 +481,12 @@ class ETradeAdapter(BaseBroker):
                 self.is_connected = False
                 return False, "Access token expired at midnight ET — reauthorize"
         try:
-            self.client.get_balance(self.account_id_key)
+            _probe_balance()
             return True, "ok"
-        except ETradeAPIError:
+        except ETradeAPIError as probe_err:
+            if _is_invalid_account_error(probe_err):
+                self.is_connected = True
+                return False, STALE_ACCOUNT_NOTE
             try:
                 return _renew_and_probe()
             except ETradeAPIError as e:
@@ -415,6 +500,44 @@ class ETradeAdapter(BaseBroker):
             except Exception as e:
                 self.is_connected = False
                 return False, f"Reauthorization required ({e})"
+
+    def _ensure_member_account(self) -> tuple[bool, str]:
+        """True when account_id_key is on the current login. Never invents a stale key.
+
+        Membership unknown (no cached list and no list_accounts) stays allowed so
+        session probes can still run. A known list that excludes the key is rebound
+        to prefer_taxable_account() before any balance call.
+        """
+        key = str(self.account_id_key or "").strip()
+        members = set(account_id_keys(getattr(self, "accounts", None)))
+        if key and members and key in members:
+            return True, ""
+        client = self.client
+        if client is None or not hasattr(client, "list_accounts"):
+            if members and key not in members:
+                self.account_id_key = None
+                self.account_discarded_stale = True
+                self.account_pick_note = STALE_ACCOUNT_NOTE
+                return False, STALE_ACCOUNT_NOTE
+            return True, ""
+        try:
+            listed = client.list_accounts() or []
+        except Exception as e:
+            if members and key not in members:
+                self.account_id_key = None
+            self.account_discarded_stale = True
+            self.account_pick_note = STALE_ACCOUNT_NOTE
+            return False, f"{STALE_ACCOUNT_NOTE} ({e})"
+        self.accounts = listed
+        new_key, discarded, note = resolve_account_id_key(listed, key)
+        if discarded:
+            self.account_discarded_stale = True
+            self.account_pick_note = note or STALE_ACCOUNT_NOTE
+        if not new_key:
+            self.account_id_key = None
+            return False, note or STALE_ACCOUNT_NOTE
+        self.account_id_key = new_key
+        return True, note
 
     def list_account_choices(self):
         return [(a.get("accountIdKey"), label_account(a), _is_ira_account(a)) for a in (self.accounts or [])]

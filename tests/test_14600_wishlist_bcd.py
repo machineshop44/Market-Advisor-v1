@@ -61,6 +61,20 @@ class TestWashoutReclaim(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class TestPacketBulletSplit(unittest.TestCase):
+    def test_extracts_distinct_lines_from_joined_brief(self):
+        brief = (
+            "RH scan wants ~$8 of ADA | Fee bar: go | "
+            "Leftover BP after top ticket ~$8: $32 | Sleeve alts: SOL(70)"
+        )
+        bullets = ac.extract_advisor_bullets(brief=brief, detail="")
+        self.assertEqual(len(bullets), 3)
+        self.assertTrue(bullets[0].startswith("Fee bar:"))
+        shown = ac.brief_without_packet_bullets(brief, bullets)
+        self.assertNotIn("Fee bar:", shown)
+        self.assertIn("ADA", shown)
+
+
 class TestSessionStrip(unittest.TestCase):
     def test_strip(self):
         s = ac.format_swing_session_strip(

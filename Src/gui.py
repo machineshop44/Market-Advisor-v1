@@ -6448,12 +6448,17 @@ class MarketAdvisorGUI(QMainWindow):
                     bp_c = 0.0
                 if bp_c > 0:
                     sleeve_bp = (sleeve_bp or 0.0) + bp_c
+            tc_strip = theme_colors(self.dark_mode)
+            strip.setStyleSheet(
+                f"font-size: {ui_px(13)}px; font-weight: 700; color: {tc_strip['text']}; "
+                f"padding: {ui_px(2)}px 0 {ui_px(4)}px 0;"
+            )
             strip.setText(
                 _auto_cycle.format_swing_session_strip(
                     equity_session=sess_lbl,
                     crypto_regime_blocked=crypto_blocked,
                     sleeve_free_bp=sleeve_bp,
-                )[:72]
+                )
             )
 
     def _set_home_coach_line(self, message: str):
@@ -7542,6 +7547,7 @@ class MarketAdvisorGUI(QMainWindow):
                     f"[Companion] E*TRADE reauth complete ({et.environment}) "
                     f"account={et.account_id_key}"
                 )
+                self._sync_etrade_account_after_login("companion")
                 self.refresh_account_balances()
                 self._update_autotrade_ui()
                 self._maybe_restore_etrade_arm(source="companion_oauth")
@@ -7740,6 +7746,7 @@ class MarketAdvisorGUI(QMainWindow):
                     "last": getattr(self, "_last_frac_policy", None) or {},
                 },
                 "etrade": self._etrade_monitor_snapshot(),
+                "exit_blocked": self._exit_blocked_monitor_rows(),
                 "halted": bool(getattr(self, "_panic_halted", False)),
                 "armed_any": any(self.auto_trade_enabled.values()),
                 "desk_runtime": {
@@ -7819,6 +7826,23 @@ class MarketAdvisorGUI(QMainWindow):
     def _now_et(self):
         """US Eastern — Robinhood equity sessions are always quoted in ET."""
         return datetime.now(ZoneInfo("America/New_York"))
+
+    def _exit_blocked_monitor_rows(self):
+        """Coinbase bags whose exit is waiting on an unsettled hold."""
+        rows = []
+        cb = (getattr(self, "brokers", None) or {}).get("Coinbase")
+        blocked = getattr(cb, "exit_blocked", None) or {}
+        if not isinstance(blocked, dict):
+            return rows
+        for ticker, state in blocked.items():
+            if not state:
+                continue
+            rows.append({
+                "broker": "Coinbase",
+                "ticker": str(ticker),
+                "state": str(state),
+            })
+        return rows
 
     def _etrade_monitor_snapshot(self):
         """Compact E*TRADE env / BP stub for web monitor + companion."""
@@ -8989,6 +9013,17 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_heat_lbl = QLabel("Risk — · BP headroom — · Session —")
         self.home_heat_lbl.setWordWrap(True)
         self.home_heat_lbl.setStyleSheet(f"font-size: {ui_px(12)}px;")
+        self.home_session_strip = QLabel("Equities: — | Crypto: — | Sleeve: —")
+        self.home_session_strip.setObjectName("homeSessionStrip")
+        self.home_session_strip.setWordWrap(False)
+        tc_strip = theme_colors(self.dark_mode)
+        self.home_session_strip.setStyleSheet(
+            f"font-size: {ui_px(13)}px; font-weight: 700; color: {tc_strip['text']}; "
+            f"padding: {ui_px(2)}px 0 {ui_px(4)}px 0;"
+        )
+        self.home_session_strip.setToolTip(
+            "Swing session strip — equities session · crypto regime · free sleeve BP."
+        )
         chip_row = QHBoxLayout()
         chip_row.setSpacing(ui_px(8))
         self.home_dd_chip = QLabel("DD: ok")
@@ -9004,13 +9039,11 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_ach_chip = QLabel("ACH: —")
         self.home_idle_chip = QLabel("Idle: —")
         self.home_sleeve_chip = QLabel("Sleeve: —")
-        self.home_session_strip = QLabel("Equities: — | Crypto: — | Sleeve: —")
         for chip in (
             self.home_dd_chip, self.home_loss_chip, self.home_regime_chip, self.home_stops_chip,
             self.home_overnight_chip, self.home_shadow_chip, self.home_fill_chip,
             self.home_pnl_chip, self.home_frac_chip, self.home_locked_chip,
             self.home_ach_chip, self.home_idle_chip, self.home_sleeve_chip,
-            self.home_session_strip,
         ):
             chip.setStyleSheet(
                 f"font-size: {ui_px(11)}px; font-weight: 600; padding: {ui_px(2)}px {ui_px(8)}px;"
@@ -9024,9 +9057,6 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.home_sleeve_chip.setToolTip(
             "Sleeve fill coach — ≥2 cleared names leaving free BP (rails unchanged)."
-        )
-        self.home_session_strip.setToolTip(
-            "Swing session strip — equities session · crypto regime · free sleeve BP."
         )
         self.home_repair_stops_btn = QPushButton("Repair stops")
         self.home_repair_stops_btn.setObjectName("repairStopsBtn")
@@ -9052,6 +9082,7 @@ class MarketAdvisorGUI(QMainWindow):
             "Growth posture skips SPY; Advisor approve can override."
         )
         heat_lay.addWidget(self.home_heat_lbl)
+        heat_lay.addWidget(self.home_session_strip)
         self.home_trader_lbl = QLabel("Desk context — loading…")
         self.home_trader_lbl.setWordWrap(True)
         self.home_trader_lbl.setStyleSheet(f"font-size: {ui_px(11)}px; color: #555;")
@@ -10530,11 +10561,8 @@ class MarketAdvisorGUI(QMainWindow):
         self.reports_fee_chip = QLabel("Fee drag: —")
         self.reports_win_chip = QLabel("Win net: —")
         for ch in (self.reports_net_chip, self.reports_fee_chip, self.reports_win_chip):
-            ch.setStyleSheet(
-                f"font-size: {ui_px(13)}px; font-weight: 700; color: {tc['text']}; "
-                f"padding: {ui_px(4)}px {ui_px(10)}px;"
-            )
             chip_host.addWidget(ch)
+        self._style_reports_contrast()
         chip_host.addStretch(1)
         layout.addLayout(chip_host)
 
@@ -10640,6 +10668,7 @@ class MarketAdvisorGUI(QMainWindow):
         layout.addStretch(1)
         scroll.setWidget(inner)
         outer.addWidget(scroll)
+        self._style_reports_contrast()
         # Journal analytics can hitch on large JSONL — wait until UI has settled
         QTimer.singleShot(2500, self.refresh_reports)
         return tab  # nested under Journal
@@ -13332,20 +13361,20 @@ class MarketAdvisorGUI(QMainWindow):
     def _populate_etrade_account_combo(self):
         if not hasattr(self, "et_account_combo"):
             return
+        from etrade_broker import combo_account_rows
         combo = self.et_account_combo
         combo.clear()
         et = self.brokers.get("E*TRADE")
         choices = et.list_account_choices() if et and hasattr(et, "list_account_choices") else []
         saved = self.settings.get("etrade_account_id_key", "")
-        sel_idx = 0
-        for i, (key, label, is_ira) in enumerate(choices):
+        rows, sel_idx, dropped = combo_account_rows(choices, saved)
+        for label, key in rows:
             combo.addItem(label, key)
-            if key and key == saved:
-                sel_idx = i
-        if not choices and saved:
-            combo.addItem(f"Saved · {saved}", saved)
         if combo.count():
             combo.setCurrentIndex(sel_idx)
+        if dropped:
+            self.settings["etrade_account_id_key"] = ""
+            self.log_event("[E*TRADE] saved account not on this login — pick account")
 
     def _etrade_creds_base(self):
         env = self.et_env_combo.currentText() if hasattr(self, "et_env_combo") else "sandbox"
@@ -13370,13 +13399,63 @@ class MarketAdvisorGUI(QMainWindow):
                 if hasattr(self, "et_live_trading_chk")
                 else self.settings.get("etrade_live_trading", False)
             ),
-            "account_id_key": (
-                self.et_account_combo.currentData()
-                if hasattr(self, "et_account_combo") and self.et_account_combo.count()
-                else self.settings.get("etrade_account_id_key", "")
-            ),
+            "account_id_key": self._etrade_account_key_for_login(),
             "token_expires_at": self.settings.get("etrade_token_expires_at", 0),
         }
+
+    def _etrade_account_key_for_login(self) -> str:
+        """Saved key only when it is still on the live account list.
+
+        A dangling "Saved · {key}" row must not go back out after list_accounts()
+        has loaded a set that does not include it.
+        """
+        from etrade_broker import account_id_keys
+        saved = str(self.settings.get("etrade_account_id_key") or "").strip()
+        combo = getattr(self, "et_account_combo", None)
+        data = ""
+        label = ""
+        if combo is not None and combo.count():
+            data = str(combo.currentData() or "").strip()
+            label = str(combo.currentText() or "")
+        et = (getattr(self, "brokers", None) or {}).get("E*TRADE")
+        live = set(account_id_keys(getattr(et, "accounts", None) if et is not None else None))
+        if live:
+            if data and data in live:
+                return data
+            if saved and saved in live:
+                return saved
+            return ""
+        if label.startswith("Saved ·"):
+            return data or saved
+        return data or saved
+
+    def _sync_etrade_account_after_login(self, source: str):
+        """Persist the resolved account and say so once if the saved key was dropped."""
+        et = (getattr(self, "brokers", None) or {}).get("E*TRADE")
+        if et is None:
+            return
+        key = str(getattr(et, "account_id_key", "") or "")
+        if key:
+            self.settings["etrade_account_id_key"] = key
+        discarded = bool(getattr(et, "account_discarded_stale", False))
+        note = str(getattr(et, "account_pick_note", "") or "").strip()
+        if discarded and note:
+            self.log_event(f"[E*TRADE] {note}")
+            et.account_discarded_stale = False
+            if source == "connect" and not getattr(self, "_et_stale_account_toasted", False):
+                self._et_stale_account_toasted = True
+                QMessageBox.information(
+                    self,
+                    "E*TRADE account",
+                    f"{note}\n\n"
+                    "Balances are on the taxable account from this login. "
+                    "Confirm the account picker before the next buy.",
+                )
+        try:
+            if key or discarded:
+                save_settings(self.settings)
+        except Exception:
+            pass
 
     def _etrade_start_oauth(self):
         creds = self._etrade_creds_base()
@@ -13465,6 +13544,7 @@ class MarketAdvisorGUI(QMainWindow):
             if hasattr(self, "et_secret_input"):
                 self.et_secret_input.clear()
             self.log_event(f"[E*TRADE] Connected ({et.environment}) account={et.account_id_key}")
+            self._sync_etrade_account_after_login("connect")
             if str(et.environment).lower() != "live" and self.settings["etrade_live_trading"]:
                 self.log_event(
                     "[E*TRADE] Note: Live order checkbox is ON but Environment is "
@@ -13947,12 +14027,10 @@ class MarketAdvisorGUI(QMainWindow):
             if hasattr(self, "_update_reauth_banner"):
                 self._update_reauth_banner()
                 et = self.brokers.get("E*TRADE")
-                if et and getattr(et, "token_expires_at", None):
-                    self.settings["etrade_token_expires_at"] = float(et.token_expires_at)
-                    self.settings["etrade_account_id_key"] = et.account_id_key or self.settings.get(
-                        "etrade_account_id_key", ""
-                    )
-                    save_settings(self.settings)
+                if et and getattr(et, "is_connected", False):
+                    if getattr(et, "token_expires_at", None):
+                        self.settings["etrade_token_expires_at"] = float(et.token_expires_at)
+                    self._sync_etrade_account_after_login("startup")
             elif self.settings.get("etrade_consumer_key"):
                 detail = result.get("et_msg") or "reauth required"
                 self._set_broker_status("E*TRADE", "🔴 Reauth needed", "color: #FF5252; font-weight: bold;")
@@ -15003,6 +15081,16 @@ class MarketAdvisorGUI(QMainWindow):
             )
             ai_brief = str(p.get("ai_brief") or "").strip()
             ai_verdict = str(p.get("ai_verdict") or "").strip()
+            bullets = []
+            try:
+                bullets = _auto_cycle.extract_advisor_bullets(
+                    stored=p.get("ai_bullets"),
+                    brief=ai_brief,
+                    detail=str(p.get("ai_detail") or ""),
+                )
+                ai_brief = _auto_cycle.brief_without_packet_bullets(ai_brief, bullets)
+            except Exception:
+                bullets = []
             if ai_brief:
                 tag = f"[{ai_verdict.upper()}] " if ai_verdict else ""
                 base += f"\n  AI: {tag}{ai_brief}"
@@ -15010,6 +15098,8 @@ class MarketAdvisorGUI(QMainWindow):
                 self.settings.get("advisor_ai_source") or "local"
             ) != "local":
                 base += "\n  AI: analyzing…"
+            for bullet in bullets:
+                base += f"\n  {bullet}"
             lines.append(base)
         self.home_advisor_lbl.setText("\n".join(lines))
 
@@ -17823,10 +17913,7 @@ class MarketAdvisorGUI(QMainWindow):
                     et = self.brokers.get("E*TRADE")
                     if et and getattr(et, "token_expires_at", None):
                         self.settings["etrade_token_expires_at"] = float(et.token_expires_at)
-                        try:
-                            save_settings(self.settings)
-                        except Exception:
-                            pass
+                    self._sync_etrade_account_after_login("reconnect")
             else:
                 streak = self._reconnect_fail_streak.get(broker_name, 0) + 1
                 self._reconnect_fail_streak[broker_name] = streak
@@ -24979,6 +25066,53 @@ class MarketAdvisorGUI(QMainWindow):
             self.loss_spin.setValue(round(eq * pct, 2))
             self.settings["daily_loss_limit"] = round(eq * pct, 2)
 
+    def _style_reports_contrast(self):
+        """Keep Reports chips and the broker table readable after Use Light / Use Dark."""
+        if not hasattr(self, "reports_net_chip"):
+            return
+        tc = theme_colors(bool(getattr(self, "dark_mode", True)))
+        dark = bool(getattr(self, "dark_mode", True))
+        bg = "#E8EDF2" if not dark else "#1B2130"
+        border = "#5F6B7A" if not dark else "#4A5568"
+        page = "#FFFFFF" if not dark else "#141820"
+        alt = "#F4F6F8" if not dark else "#1C2330"
+        chip_css = (
+            f"font-size: {ui_px(13)}px; font-weight: 700; color: {tc['text']}; "
+            f"background-color: {bg}; border: 1px solid {border}; "
+            f"border-radius: {ui_px(6)}px; padding: {ui_px(4)}px {ui_px(10)}px;"
+        )
+        for name in ("reports_net_chip", "reports_fee_chip", "reports_win_chip"):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setStyleSheet(chip_css)
+        table = getattr(self, "reports_broker_table", None)
+        if table is not None:
+            table.setStyleSheet(
+                "QTableWidget {"
+                f"color: {tc['text']}; background-color: {page}; "
+                f"alternate-background-color: {alt}; gridline-color: {border};"
+                "}"
+                "QHeaderView::section {"
+                f"color: {tc['text']}; background-color: {bg}; font-weight: 600; "
+                "padding: 4px; border: none;"
+                "}"
+            )
+        body = f"font-size: {ui_px(12)}px; font-weight: 600; color: {tc['text']};"
+        mono = (
+            f"font-size: {ui_px(11)}px; font-family: Consolas, 'Courier New', monospace; "
+            f"color: {tc['text']};"
+        )
+        for name, css in (
+            ("reports_summary_lbl", f"font-size: {ui_px(14)}px; font-weight: 600; color: {tc['text']};"),
+            ("reports_engine_lbl", body),
+            ("reports_roundtrip_lbl", mono),
+            ("reports_decisions_lbl", body),
+            ("reports_posture_lbl", body),
+        ):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setStyleSheet(css)
+
     def toggle_dark_mode(self):
         self.dark_mode = not self.dark_mode
         self.settings["dark_mode"] = self.dark_mode
@@ -24989,6 +25123,7 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.apply_theme()
         self._style_home_cards()
+        self._style_reports_contrast()
         self._reset_autotrader_banner_style()
         self.update_market_status()
         self._update_discord_webhook_status()

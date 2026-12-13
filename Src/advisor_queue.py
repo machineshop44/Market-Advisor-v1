@@ -293,6 +293,11 @@ def patch_ai(proposal_id: str, ai: dict) -> dict | None:
                 p["ai_verdict"] = str(ai.get("verdict") or "")
                 p["ai_brief"] = str(ai.get("brief") or "")[:500]
                 p["ai_detail"] = str(ai.get("detail") or "")[:500]
+                raw_bullets = ai.get("packet_bullets")
+                if isinstance(raw_bullets, (list, tuple)):
+                    p["ai_bullets"] = [
+                        str(item)[:96] for item in list(raw_bullets)[:3] if str(item or "").strip()
+                    ]
                 p["ai_source"] = str(ai.get("source") or "")
                 p["ai_error"] = str(ai.get("error") or "")[:200]
                 p["ai_at"] = float(time.time())

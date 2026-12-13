@@ -723,6 +723,7 @@ def local_analyze_proposal(proposal: dict, context: dict | None = None) -> dict:
             "verdict": verdict,
             "brief": " ".join(brief_parts)[:420],
             "detail": "; ".join(detail_bits),
+            "packet_bullets": list(bullets),
             "source": "local",
             "ok": True,
             "retry_after_min": default_retry_after_min(
@@ -1623,6 +1624,7 @@ def analyze_proposal(
                 "retry_after_min": result.get("retry_after_min"),
                 "source": result["provider"],
                 "ok": True,
+                "packet_bullets": list(local.get("packet_bullets") or []),
                 "research": research,
                 "live_research": bool(result.get("live_research")),
                 "failover_chain": list(chain),

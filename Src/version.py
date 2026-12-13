@@ -14,13 +14,13 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.0"
+__version__ = "1.46.1"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Phases B–D′: catalyst tape confirm + Advisor fee/BP/alts bullets; "
-    "washout reclaim (Swing, off); scanner CTA hierarchy; Reports chips; "
-    "AT ON green ≠ HALT; session strip; Settings label cleanup."
+    "E*TRADE: validate accountIdKey against list_accounts (no 7001 stale probe); "
+    "Coinbase unsettled hold retries in ~20s (exit blocked, not a long park); "
+    "light Reports contrast; Home session strip; Advisor fee/BP/alts lines."
 )
 
 

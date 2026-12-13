@@ -108,6 +108,33 @@ def advisor_packet_bullets(
     return bullets
 
 
+def extract_advisor_bullets(*, stored=None, brief="", detail="") -> list[str]:
+    """Fee / leftover BP / sleeve lines, preferring a stored list over brief text."""
+    out: list[str] = []
+    for item in list(stored or []):
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    if len(out) >= 3:
+        return out[:3]
+    blob = f"{detail or ''}\n{brief or ''}"
+    for bit in blob.replace("|", "\n").replace(";", "\n").split("\n"):
+        text = bit.strip()
+        if text.startswith(("Fee bar:", "Leftover BP", "Sleeve alts:")) and text not in out:
+            out.append(text)
+    return out[:3]
+
+
+def brief_without_packet_bullets(brief: str, bullets=None) -> str:
+    """Drop packet bullets already joined into the AI brief so the card can show them alone."""
+    text = str(brief or "")
+    for bullet in list(bullets or []):
+        text = text.replace(str(bullet), "")
+    while "  " in text:
+        text = text.replace("  ", " ")
+    return text.replace(" | ", " ").strip(" |").strip()
+
+
 def format_swing_session_strip(
     *,
     equity_session: str = "",

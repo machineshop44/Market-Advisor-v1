@@ -356,5 +356,99 @@ class TestOAuthRequestTokenSurvivesLogin(unittest.TestCase):
             self.assertEqual(msg, _MISSING_REQUEST_TOKEN_MSG)
 
 
+class TestStaleAccountKey(unittest.TestCase):
+    def _login(self, et, accounts, selected):
+        mock_client = MagicMock()
+        mock_client.access_token = "at"
+        mock_client.access_token_secret = "ats"
+        mock_client.list_accounts.return_value = accounts
+        mock_client.get_balance.return_value = {"BalanceResponse": {}}
+        with patch("etrade_broker.ETradeClient", return_value=mock_client), \
+             patch("etrade_broker.store_etrade_secret"), \
+             patch("etrade_broker.load_etrade_secret", return_value=""), \
+             patch("etrade_broker.clear_pending_oauth"):
+            ok, msg = et.login({
+                "environment": "sandbox",
+                "consumer_key": "ck",
+                "consumer_secret": "cs",
+                "access_token": "at",
+                "access_token_secret": "ats",
+                "account_id_key": selected,
+            })
+        return ok, msg, mock_client
+
+    def test_bad_key_falls_back_and_does_not_probe_stale(self):
+        from etrade_broker import ETradeAdapter, STALE_ACCOUNT_NOTE
+        et = ETradeAdapter()
+        accounts = [
+            {"accountIdKey": "ira1", "accountType": "ROTHIRA", "accountName": "Roth"},
+            {"accountIdKey": "good", "accountType": "INDIVIDUAL", "accountName": "Brokerage"},
+        ]
+        ok, msg, client = self._login(et, accounts, "DEAD-7001")
+        self.assertTrue(ok, msg)
+        self.assertEqual(et.account_id_key, "good")
+        self.assertTrue(et.account_discarded_stale)
+        self.assertEqual(et.account_pick_note, STALE_ACCOUNT_NOTE)
+        client.get_balance.assert_called_once_with("good")
+
+    def test_bad_key_with_no_accounts_never_probes_balance(self):
+        from etrade_broker import ETradeAdapter, STALE_ACCOUNT_NOTE
+        et = ETradeAdapter()
+        ok, msg, client = self._login(et, [], "DEAD-7001")
+        self.assertFalse(ok)
+        self.assertIn(STALE_ACCOUNT_NOTE, msg)
+        self.assertIsNone(et.account_id_key)
+        client.get_balance.assert_not_called()
+
+    def test_good_key_probes_that_account(self):
+        from etrade_broker import ETradeAdapter
+        et = ETradeAdapter()
+        accounts = [
+            {"accountIdKey": "good", "accountType": "INDIVIDUAL", "accountName": "Brokerage"},
+        ]
+        ok, msg, client = self._login(et, accounts, "good")
+        self.assertTrue(ok, msg)
+        self.assertEqual(et.account_id_key, "good")
+        self.assertFalse(et.account_discarded_stale)
+        client.get_balance.assert_called_once_with("good")
+
+    def test_ensure_session_rebinds_before_balance(self):
+        from etrade_broker import ETradeAdapter
+        et = ETradeAdapter()
+        et.is_connected = True
+        et.environment = "sandbox"
+        et.token_expires_at = None
+        et.account_id_key = "DEAD-7001"
+        et.accounts = [{"accountIdKey": "good", "accountType": "INDIVIDUAL"}]
+        et.client = MagicMock()
+        et.client.access_token = "at"
+        et.client.list_accounts.return_value = [
+            {"accountIdKey": "good", "accountType": "INDIVIDUAL"}
+        ]
+        et.client.get_balance.return_value = {}
+        ok, msg = et.ensure_session()
+        self.assertTrue(ok, msg)
+        self.assertEqual(et.account_id_key, "good")
+        et.client.get_balance.assert_called_once_with("good")
+
+    def test_combo_drops_dangling_saved_row(self):
+        from etrade_broker import combo_account_rows
+        rows, sel, dropped = combo_account_rows(
+            [("good", "Brokerage", False)],
+            saved="DEAD-7001",
+        )
+        self.assertTrue(dropped)
+        self.assertEqual(rows, [("Brokerage", "good")])
+        self.assertEqual(sel, 0)
+        self.assertFalse(any(label.startswith("Saved ·") for label, _k in rows))
+
+    def test_combo_keeps_saved_placeholder_before_list(self):
+        from etrade_broker import combo_account_rows
+        rows, sel, dropped = combo_account_rows([], saved="pending")
+        self.assertFalse(dropped)
+        self.assertEqual(rows, [("Saved · pending", "pending")])
+        self.assertEqual(sel, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
