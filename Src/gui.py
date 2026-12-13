@@ -3675,7 +3675,9 @@ class MarketAdvisorGUI(QMainWindow):
                 sess, broker=self.brokers.get("E*TRADE"),
             )
             if not ok:
-                return why
+                # Bare reason has no "Skipped:" — backoff never armed and the
+                # same weekend TTP skip re-hit the API every portfolio pulse.
+                return _auto_cycle.etrade_session_skip_status(why)
         # Refresh RH equity session at place-time so premarket EXTENDED flags
         # do not leak into the first RTH tick (hours mismatch → 30m sell backoff).
         if (not is_crypto_pre) and broker_name == "Robinhood":
@@ -5168,6 +5170,7 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_et_bp_lbl.setToolTip(bp_tip)
         self.home_et_pl_lbl.setText(f"Day P&L: {pl_display}")
         self.home_et_pl_lbl.setStyleSheet(metric_label_style(color, 15))
+        self._paint_reports_et_honesty(bp_f)
         if hasattr(self, "home_et_env_chip"):
             chip, tip, col = _auto_cycle.etrade_home_env_chip(
                 environment=env,
@@ -5181,6 +5184,57 @@ class MarketAdvisorGUI(QMainWindow):
                 f"font-size: {ui_px(11)}px; font-weight: 700; color: {col}; "
                 f"padding: {ui_px(2)}px {ui_px(8)}px;"
             )
+
+    def _paint_reports_et_honesty(self, bp=None):
+        """Reports E*TRADE line tracks the BP Home just painted, not a stale $0."""
+        lbl = getattr(self, "reports_et_honesty_lbl", None)
+        if lbl is None:
+            return
+        try:
+            if bp is None:
+                note = (self._etrade_monitor_snapshot() or {}).get("note") or ""
+            else:
+                et = self.brokers.get("E*TRADE")
+                env = str(
+                    getattr(et, "environment", None)
+                    or self.settings.get("etrade_environment", "sandbox")
+                )
+                live_ok = bool(
+                    getattr(et, "live_trading_enabled", False)
+                    or self.settings.get("etrade_live_trading", False)
+                )
+                note = _decision_log.etrade_path_honesty_note(
+                    environment=env,
+                    live_trading=live_ok,
+                    buying_power=float(bp or 0.0),
+                    paper_mode=bool(self.paper_mode),
+                    min_trade_dollars=float(self.settings.get("min_trade_dollars", 5.0) or 5.0),
+                )
+            lbl.setText(
+                note or "E*TRADE: connect in Settings for sandbox/live path status."
+            )
+        except Exception:
+            lbl.setText("E*TRADE path: —")
+
+    def _paint_home_exit_blocked(self, rows):
+        lbl = getattr(self, "home_exit_blocked_lbl", None)
+        if lbl is None:
+            return
+        rows = [r for r in (rows or []) if isinstance(r, dict) and r.get("ticker")]
+        if not rows:
+            lbl.setVisible(False)
+            lbl.setText("")
+            return
+        tc = theme_colors(bool(getattr(self, "dark_mode", True)))
+        bits = []
+        for r in rows:
+            state = str(r.get("state") or "exit blocked")
+            bits.append(f"{r.get('ticker')} — {state}")
+        lbl.setStyleSheet(
+            f"font-size: {ui_px(12)}px; font-weight: 700; color: {tc['danger']};"
+        )
+        lbl.setText("Exit blocked: " + " · ".join(bits))
+        lbl.setVisible(True)
 
     def _on_all_balances_fetched(self, totals):
         merged, trusted = self._merge_balance_totals(totals if isinstance(totals, dict) else {})
@@ -7707,6 +7761,8 @@ class MarketAdvisorGUI(QMainWindow):
                 self._monitor_digest_cache = trader_digest
                 self._monitor_digest_key = digest_key
                 self._monitor_digest_at = now_ts
+            blocked_rows = self._exit_blocked_monitor_rows()
+            self._paint_home_exit_blocked(blocked_rows)
             status_payload = {
                 "mode": "PAPER" if self.paper_mode else "LIVE",
                 "market": market,
@@ -7746,7 +7802,7 @@ class MarketAdvisorGUI(QMainWindow):
                     "last": getattr(self, "_last_frac_policy", None) or {},
                 },
                 "etrade": self._etrade_monitor_snapshot(),
-                "exit_blocked": self._exit_blocked_monitor_rows(),
+                "exit_blocked": blocked_rows,
                 "halted": bool(getattr(self, "_panic_halted", False)),
                 "armed_any": any(self.auto_trade_enabled.values()),
                 "desk_runtime": {
@@ -9091,6 +9147,14 @@ class MarketAdvisorGUI(QMainWindow):
             "regime, engines, and blockers — same snapshot as Advisor AI and remote monitor."
         )
         heat_lay.addWidget(self.home_trader_lbl)
+        self.home_exit_blocked_lbl = QLabel("")
+        self.home_exit_blocked_lbl.setWordWrap(True)
+        self.home_exit_blocked_lbl.setVisible(False)
+        self.home_exit_blocked_lbl.setToolTip(
+            "Coinbase exit is waiting on an unsettled hold. The sell retries in about 20s. "
+            "A partial fill sells only the free size; the rest stays blocked until it releases."
+        )
+        heat_lay.addWidget(self.home_exit_blocked_lbl)
         self.home_coach_lbl = QLabel("")
         self.home_coach_lbl.setWordWrap(True)
         self.home_coach_lbl.setStyleSheet(
@@ -11044,15 +11108,7 @@ class MarketAdvisorGUI(QMainWindow):
         except Exception:
             pass
 
-        if hasattr(self, "reports_et_honesty_lbl"):
-            try:
-                snap = self._etrade_monitor_snapshot()
-                self.reports_et_honesty_lbl.setText(
-                    snap.get("note")
-                    or "E*TRADE: connect in Settings for sandbox/live path status."
-                )
-            except Exception:
-                self.reports_et_honesty_lbl.setText("E*TRADE path: —")
+        self._paint_reports_et_honesty()
 
         fee_lines = payload.get("fee_lines") or []
         if hasattr(self, "reports_fee_conf_lbl"):
@@ -22929,18 +22985,43 @@ class MarketAdvisorGUI(QMainWindow):
             for _row, ticker, *_rest in items
             if (_rest[0] if _rest else self.cycle_broker_name) == "E*TRADE"
         ]
+        et_session_ok = True
+        try:
+            et_session_ok, _ = _auto_cycle.etrade_equity_session_ok(
+                self.get_equity_session_info(), broker=et,
+            )
+        except Exception:
+            et_session_ok = True
+        # Closed session: one quote batch, then reuse it for hours. Do not
+        # re-hit get_quotes every portfolio pulse for a sell that cannot fire.
         if et_ticks and et and hasattr(et, "prefetch_quotes"):
-            try:
-                et.prefetch_quotes(et_ticks)
-            except Exception:
-                pass
+            need_quotes = bool(et_session_ok)
+            if not need_quotes and hasattr(et, "_cached_quote"):
+                need_quotes = any(
+                    float(et._cached_quote(t, max_age_sec=6 * 3600) or 0.0) <= 0
+                    for t in et_ticks
+                )
+            if need_quotes:
+                try:
+                    et.prefetch_quotes(et_ticks)
+                except Exception:
+                    pass
         with SuppressPrints():
             for row, ticker, shares, avg_cost, asset_type, *rest in items:
                 broker_name = rest[0] if rest else self.cycle_broker_name
                 broker = self.brokers.get(broker_name, self.cycle_broker)
                 knobs = posture_knobs_for_broker(broker_name, self.settings)
                 allow_flat_banks = bool(knobs.get("allow_flat_time_banks", False))
-                price = broker.get_live_price(ticker) if broker else 0.0
+                price = 0.0
+                if (
+                    broker_name == "E*TRADE"
+                    and not et_session_ok
+                    and broker is not None
+                    and hasattr(broker, "_cached_quote")
+                ):
+                    price = float(broker._cached_quote(ticker, max_age_sec=6 * 3600) or 0.0)
+                if price <= 0 and broker:
+                    price = broker.get_live_price(ticker)
                 if not price or price <= 0:
                     tu = str(ticker or "").upper()
                     if _auto_cycle.is_bankruptcy_q_ticker(tu):
@@ -25858,7 +25939,23 @@ class MarketAdvisorGUI(QMainWindow):
             view.setAutoFillBackground(True)
             combo.setPalette(pal)
 
+        self._restyle_hardcoded_muted()
         self._apply_signal_panel_theme()
+
+    def _restyle_hardcoded_muted(self):
+        """Hints built with #555/#888/#aaa follow theme muted (dark desk context was #555)."""
+        muted = theme_colors(bool(getattr(self, "dark_mode", True)))["muted"]
+        try:
+            labels = self.findChildren(QLabel)
+        except Exception:
+            return
+        for lbl in labels:
+            css = lbl.styleSheet() or ""
+            if "#888" not in css and "#555" not in css and "#aaa" not in css:
+                continue
+            lbl.setStyleSheet(
+                css.replace("#888", muted).replace("#555", muted).replace("#aaa", muted)
+            )
 
 
 if __name__ == "__main__":

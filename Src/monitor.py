@@ -504,6 +504,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="grid autos" id="auto_cards" style="margin-top:10px"></div>
 
   <div class="banner" id="banner">Waiting for app…</div>
+  <div class="banner" id="exit_blocked" style="display:none;border-color:#FF5252;color:#FF5252"></div>
   <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
     <button id="halt_btn" style="background:#B71C1C;color:#fff;border:0;padding:8px 14px;border-radius:6px;font-weight:700;cursor:pointer">HALT ALL</button>
     <span id="risk_bits" class="label" style="opacity:.85">—</span>
@@ -584,6 +585,19 @@ async function refresh(){
     bits.push(d.controls_enabled ? 'companion controls on' : 'read-only');
     document.getElementById('modehint').textContent = bits.join(' · ');
     document.getElementById('banner').textContent = d.banner || '—';
+    const xb = document.getElementById('exit_blocked');
+    if(xb){
+      const rows = d.exit_blocked || [];
+      if(!rows.length){
+        xb.style.display = 'none';
+        xb.textContent = '';
+      } else {
+        xb.style.display = 'block';
+        xb.textContent = 'Exit blocked: ' + rows.map(function(x){
+          return (x.ticker || '?') + ' — ' + (x.state || 'unsettled hold');
+        }).join(' · ');
+      }
+    }
     const c = (d.balances||{}).combined || {};
     document.getElementById('eq').textContent = money(c.equity);
     document.getElementById('cash').textContent = money(c.cash);
@@ -749,14 +763,21 @@ class _Handler(BaseHTTPRequestHandler):
             return
         return
 
+    def _drain_request_body(self):
+        """Read a POST body before answering. Unread bytes reset the TLS socket on Windows."""
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
+            return
+        try:
+            self.rfile.read(min(length, 65536))
+        except Exception:
+            pass
+
     def _unauthorized(self, locked=False):
         remaining = _auth_lockout_remaining(_client_ip(self)) if locked else 0
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="MarketAdvisor Monitor"')
-        self.send_header("Content-Type", "application/json")
-        if locked and remaining > 0:
-            self.send_header("Retry-After", str(remaining))
-        self.end_headers()
         if locked:
             msg = {
                 "ok": False,
@@ -770,7 +791,15 @@ class _Handler(BaseHTTPRequestHandler):
                 msg["lockout_seconds"] = remaining
         else:
             msg = {"ok": False, "error": "Unauthorized"}
-        self.wfile.write(json.dumps(msg).encode("utf-8"))
+        body = json.dumps(msg).encode("utf-8")
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="MarketAdvisor Monitor"')
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if locked and remaining > 0:
+            self.send_header("Retry-After", str(remaining))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _json_response(self, code, payload):
         body = json.dumps(payload).encode("utf-8")
@@ -920,11 +949,13 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         if path not in _CONTROL_POST_PATHS:
+            self._drain_request_body()
             self.send_response(404)
             self.end_headers()
             return
 
         if not _controls_enabled:
+            self._drain_request_body()
             self._json_response(403, {
                 "ok": False,
                 "error": "Remote controls are disabled. Enable Companion Controls in Settings.",
@@ -933,9 +964,11 @@ class _Handler(BaseHTTPRequestHandler):
 
         ip = _client_ip(self)
         if _auth_is_locked(ip):
+            self._drain_request_body()
             self._unauthorized(locked=True)
             return
         if not _require_auth_for_controls(self):
+            self._drain_request_body()
             self._unauthorized(locked=_auth_is_locked(ip))
             return
 

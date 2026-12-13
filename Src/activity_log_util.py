@@ -218,6 +218,10 @@ def sell_fail_ttl_for_status(status, *, default_ttl=1800) -> int:
         )
     ):
         return max(int(default_ttl or 1800), 2 * 3600)  # ≥2h
+    # Weekend / closed ET session: one line, then wait until the next 9:30 ET
+    # instead of re-scoring the same REGULAR-only skip every portfolio pulse.
+    if "regular-only" in low or "equities idle" in low:
+        return max(30 * 60, _seconds_until_et(9, 30))
     # Premarket→RTH flag race: was 90s and still thrashed every portfolio pulse.
     if "hours mismatch" in low or "market hours mismatch" in low:
         return max(int(default_ttl or 1800), 30 * 60)  # ≥30m

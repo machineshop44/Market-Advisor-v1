@@ -139,6 +139,20 @@ class TestDecisionRotate(unittest.TestCase):
                 self.assertTrue(os.path.isfile(dest))
                 self.assertFalse(os.path.isfile(path))
 
+    def test_prune_drops_archives_keeps_live(self):
+        with tempfile.TemporaryDirectory() as td:
+            live = os.path.join(td, "decision_journal.jsonl")
+            archive = os.path.join(td, "decision_journal.20261206-031500.jsonl")
+            with open(live, "w", encoding="utf-8") as f:
+                f.write("{}\n")
+            with open(archive, "wb") as f:
+                f.write(b"x" * 50)
+            with mock.patch.object(journal, "DECISION_FILE", live):
+                removed = journal.prune_decision_journal_archives()
+            self.assertEqual(removed, [archive])
+            self.assertTrue(os.path.isfile(live))
+            self.assertFalse(os.path.isfile(archive))
+
 
 class TestBuyBackoffInvalidSymbol(unittest.TestCase):
     def test_2009_backs_off(self):

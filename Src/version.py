@@ -14,13 +14,13 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.1"
+__version__ = "1.46.2"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "E*TRADE: validate accountIdKey against list_accounts (no 7001 stale probe); "
-    "Coinbase unsettled hold retries in ~20s (exit blocked, not a long park); "
-    "light Reports contrast; Home session strip; Advisor fee/BP/alts lines."
+    "E*TRADE weekend session skip backs off until 9:30 ET; Reports BP follows Home; "
+    "Advisor brief keeps the overnight line; exit-blocked shows on Home and the monitor; "
+    "Coinbase hold wait stays under 2s on the cycle; old decision-journal archives prune."
 )
 
 

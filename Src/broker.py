@@ -2845,23 +2845,31 @@ class CoinbaseAdapter(BaseBroker):
                     want = 0.0
                 # Protective stop / fresh fill keeps coins on hold. Poll, cancel the
                 # holding sell once, poll again, then sell whatever is available.
-                avail, swept, released = self.release_base_for_exit(clean, want)
+                # Short poll on the auto-cycle thread. The 20s retry covers a hold
+                # that does not clear in this call (was ~15s + ~12s per name).
+                avail, swept, released = self.release_base_for_exit(
+                    clean, want, wait_sec=1.5, sweep_wait_sec=1.5,
+                )
                 if swept:
                     print(f"Coinbase: cancelled {swept} orphan open sell(s) on {clean}")
                 if want > 0 and not released:
                     avail_dust, _ = self.position_is_dust(clean, avail, price, asset_type)
                     want_dust, _ = self.position_is_dust(clean, want, price, asset_type)
-                    if avail_dust and not want_dust:
+                    if avail <= 0 or (avail_dust and not want_dust):
                         self._mark_exit_blocked(clean, "exit blocked: unsettled hold")
                         return (
                             f"Fail: exit blocked: unsettled hold "
                             f"(available {avail:g} < position {want:g}) — retry shortly",
                             None,
                         )
-                if released or avail > 0:
-                    self._mark_exit_blocked(clean, "")
-                if avail > 0:
+                    # Partial peel: sell the free size, keep the hold visible
+                    # so the leftover stays on the exit queue.
+                    self._mark_exit_blocked(clean, "exit blocked: unsettled hold")
                     shares_val = avail
+                elif released:
+                    self._mark_exit_blocked(clean, "")
+                    if avail > 0:
+                        shares_val = avail
 
             dust, reason = self.position_is_dust(clean, shares_val, price, asset_type)
             if dust:

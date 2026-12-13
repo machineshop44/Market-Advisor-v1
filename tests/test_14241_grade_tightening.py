@@ -68,9 +68,9 @@ def test_runner_trail_widens_only_after_partial():
 
 
 def test_exit_reason_label():
-    assert ac.exit_reason_label("SELL (Hard Stop: -4.10%)") == "Hard Stop: -4.10%"
+    assert ac.exit_reason_label("SELL (Hard Stop: -4.10%)") == "[Hard Stop] Hard Stop: -4.10%"
     assert ac.exit_reason_label(
         "SELL (TTP Runner trail - Peak: +6.00%, Exit: +4.20%)"
-    ).startswith("TTP Runner trail")
+    ).startswith("[TTP]")
     assert ac.exit_reason_label("HOLD (ROI: 1.00%)") == ""
     assert ac.exit_reason_label("") == ""

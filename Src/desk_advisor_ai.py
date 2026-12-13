@@ -677,6 +677,11 @@ def local_analyze_proposal(proposal: dict, context: dict | None = None) -> dict:
     brief_parts = [f"{broker} {engine or 'scan'} wants ~${dollars:.0f} of {tick}"]
     if reasons_ok:
         brief_parts.append(reasons_ok[0])
+    # Desk mode is reasons_ok[0]. A passing overnight check is later in the list
+    # and was dropped from the brief the desk actually reads.
+    for line in reasons_ok or []:
+        if "overnight" in str(line).lower() and line not in brief_parts:
+            brief_parts.append(line)
     brief_parts.append(f"Posture {posture}. Desk will auto-apply if safety rails OK.")
     # B3 — three desk bullets: fee go/no-go, leftover BP, sleeve alts
     bullets = []

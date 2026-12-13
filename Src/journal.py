@@ -221,6 +221,36 @@ DECISION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decisi
 DECISION_ROTATE_BYTES = 40 * 1024 * 1024  # ~40 MB — rotate before the 97 MB stall
 
 
+def prune_decision_journal_archives() -> list[str]:
+    """Delete rotated decision_journal.YYYYMMDD-HHMMSS.jsonl files.
+
+    The live decision_journal.jsonl is never removed. Archives exist only so a
+    huge live file can be renamed; they are not read back.
+    """
+    removed = []
+    folder = os.path.dirname(DECISION_FILE)
+    try:
+        names = os.listdir(folder)
+    except Exception:
+        return removed
+    for name in names:
+        if not name.startswith("decision_journal.") or not name.endswith(".jsonl"):
+            continue
+        if name == os.path.basename(DECISION_FILE):
+            continue
+        # decision_journal.20261206-031500.jsonl
+        stamp = name[len("decision_journal."):-len(".jsonl")]
+        if len(stamp) < 15 or not stamp[:8].isdigit() or stamp[8] != "-":
+            continue
+        path = os.path.join(folder, name)
+        try:
+            os.remove(path)
+            removed.append(path)
+        except Exception as e:
+            print(f"Decision journal prune error: {e}")
+    return removed
+
+
 def maybe_rotate_decision_journal(*, max_bytes: int = DECISION_ROTATE_BYTES) -> str | None:
     """
     Rename a huge decision_journal.jsonl to decision_journal.YYYYMMDD-HHMMSS.jsonl.
@@ -249,6 +279,7 @@ def log_decision(entry):
     reason, regime_ok, posture, engine (optional).
     """
     maybe_rotate_decision_journal()
+    prune_decision_journal_archives()
     row = dict(entry)
     row.setdefault("timestamp", datetime.now().isoformat(timespec="seconds"))
     row.setdefault("kind", "decision")

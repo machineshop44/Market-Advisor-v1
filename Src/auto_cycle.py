@@ -1375,6 +1375,8 @@ def sell_status_should_backoff(status: str) -> bool:
             "fractional",
             "hours mismatch",
             "market hours mismatch",
+            "regular-only",
+            "equities idle",
             "24 hour market",
             "no rh crypto quote",
             "soft-dead",
@@ -2086,6 +2088,16 @@ def etrade_equity_session_ok(session: dict | None = None, *, broker=None) -> tup
         f"E*TRADE equities idle in {label} (API REGULAR-only; "
         f"avoids Extended hours / market hours mismatch)",
     )
+
+
+def etrade_session_skip_status(why: str) -> str:
+    """Sell status for a closed E*TRADE session. Must start with Skipped: so backoff engages."""
+    text = str(why or "").strip()
+    if not text:
+        return "Skipped: E*TRADE equities idle (API REGULAR-only)"
+    if text.lower().startswith("skipped"):
+        return text
+    return f"Skipped: {text}"
 
 
 def etrade_entry_near_flatten_block(now_et=None, settings=None) -> tuple[bool, str]:

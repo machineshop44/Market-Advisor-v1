@@ -143,6 +143,47 @@ class TestPlaceSellHoldBranches(unittest.TestCase):
         self.assertEqual(placed["kwargs"].get("base_size"), "2.50")
         self.assertEqual(cb.exit_blocked, {})
 
+    def test_cycle_wait_is_short_and_partial_stays_blocked(self):
+        cb = self._ready()
+        seen = {}
+
+        def _rel(*_a, **k):
+            seen["wait"] = k.get("wait_sec")
+            seen["sweep"] = k.get("sweep_wait_sec")
+            return (2.5, 0, False)
+
+        class _Client:
+            def close_position(self, **kwargs):
+                return None
+
+            def market_order_sell(self, **kwargs):
+                return None
+
+        placed = {}
+
+        def _call(fn, **kwargs):
+            name = getattr(fn, "__name__", "")
+            placed["name"] = name
+            placed["kwargs"] = kwargs
+            if name == "close_position":
+                return {"success": False}
+            return {"success": True, "success_response": {"order_id": "oid-2"}}
+
+        cb.release_base_for_exit = _rel
+        cb.client = _Client()
+        cb._cb_call = _call
+        cb._cb_payload = lambda res: res
+        cb.confirm_order = lambda *a, **k: (True, "filled")
+        status, oid = cb.place_sell_order(
+            "AERO", "crypto", 2.0, 10.0, 0.0, False, sell_all=True,
+        )
+        self.assertLessEqual(seen["wait"], 2.0)
+        self.assertLessEqual(seen["sweep"], 2.0)
+        self.assertIn("Sell-All", status)
+        self.assertEqual(oid, "oid-2")
+        self.assertEqual(placed["kwargs"].get("base_size"), "2.50")
+        self.assertEqual(cb.exit_blocked.get("AERO"), "exit blocked: unsettled hold")
+
 
 class TestHoldBackoff(unittest.TestCase):
     def test_unsettled_hold_retries_in_seconds(self):
