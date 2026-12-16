@@ -203,6 +203,11 @@ def sell_fail_ttl_for_status(status, *, default_ttl=1800) -> int:
     # Ghost / sync lag positions: hammering every 30m burns log + API.
     if "insufficient_fund" in low or "insufficient balance" in low:
         return max(int(default_ttl or 1800), 6 * 3600)  # ≥6h
+    # Closed E*TRADE session before the generic "overnight" word. The session
+    # label OVERNIGHT contains that word, and it was taking the 2h park
+    # instead of waiting until 9:30 ET.
+    if "regular-only" in low or "equities idle" in low:
+        return max(30 * 60, _seconds_until_et(9, 30))
     # Overnight / no-quote / soft-dead — wait for a real session/API recovery.
     if any(
         k in low
@@ -218,10 +223,6 @@ def sell_fail_ttl_for_status(status, *, default_ttl=1800) -> int:
         )
     ):
         return max(int(default_ttl or 1800), 2 * 3600)  # ≥2h
-    # Weekend / closed ET session: one line, then wait until the next 9:30 ET
-    # instead of re-scoring the same REGULAR-only skip every portfolio pulse.
-    if "regular-only" in low or "equities idle" in low:
-        return max(30 * 60, _seconds_until_et(9, 30))
     # Premarket→RTH flag race: was 90s and still thrashed every portfolio pulse.
     if "hours mismatch" in low or "market hours mismatch" in low:
         return max(int(default_ttl or 1800), 30 * 60)  # ≥30m

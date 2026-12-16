@@ -14,13 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.2"
+__version__ = "1.46.3"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "E*TRADE weekend session skip backs off until 9:30 ET; Reports BP follows Home; "
-    "Advisor brief keeps the overnight line; exit-blocked shows on Home and the monitor; "
-    "Coinbase hold wait stays under 2s on the cycle; old decision-journal archives prune."
+    "E*TRADE OVERNIGHT session skip waits until 9:30 ET, not the 2h overnight park; "
+    "decision-journal archives prune at boot."
 )
 
 

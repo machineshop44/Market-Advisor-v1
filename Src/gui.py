@@ -1844,6 +1844,15 @@ class MarketAdvisorGUI(QMainWindow):
         self.log_event("Application initialized. Verifying connections...")
         self.log_event(f"Version {APP_VERSION}" + (f" — {VERSION_NOTE}" if VERSION_NOTE else ""))
         try:
+            import journal as _journal_boot
+            _pruned = _journal_boot.prune_decision_journal_archives()
+            if _pruned:
+                self.log_event(
+                    f"Pruned {len(_pruned)} old decision-journal archive(s) at boot"
+                )
+        except Exception:
+            pass
+        try:
             import crash_log as cl
 
             self.log_event(f"Crash log: {cl.crash_log_path()}")

@@ -19,6 +19,20 @@ def test_weekend_skip_backs_off_until_open():
     assert alu.sell_fail_ttl_for_status(status) >= 30 * 60
 
 
+def test_overnight_label_uses_session_ttl_not_two_hour_park():
+    """Session label OVERNIGHT contains the word overnight. That must not win."""
+    ok, why = ac.etrade_equity_session_ok({"label": "OVERNIGHT"})
+    assert ok is False
+    status = ac.etrade_session_skip_status(why)
+    assert "overnight" in status.lower()
+    assert "equities idle" in status.lower()
+    until_open = max(30 * 60, alu._seconds_until_et(9, 30))
+    assert alu.sell_fail_ttl_for_status(status) == until_open
+    plain = "Skipped: Overnight/late session — RH blocks fractional equity sells"
+    assert alu.sell_fail_ttl_for_status(plain) >= 2 * 3600
+    assert alu.sell_fail_ttl_for_status(plain) != until_open or until_open >= 2 * 3600
+
+
 def test_local_brief_keeps_overnight_behind_desk_mode():
     prop = {
         "ticker": "AMC",
