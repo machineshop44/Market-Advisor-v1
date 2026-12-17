@@ -52,6 +52,9 @@ class MainActivity : AppCompatActivity() {
     /** Authorize URL of the in-flight OAuth — reused on retry so the desk's request token stays valid. */
     private var pendingAuthorizeUrl: String? = null
 
+    /** Id of the proposal the Approve button is about to send. */
+    private var advisorTopId: String = ""
+
     private val etradeAuth = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { res ->
@@ -325,6 +328,27 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
+    private fun formatHoldings(rows: List<MonitorApi.Holding>): String {
+        if (rows.isEmpty()) return "Holdings: none published"
+        return "Holdings:\n" + rows.take(12).joinToString("\n") { h ->
+            val cost = if (h.cost > 0) String.format(Locale.US, "cost $%.2f", h.cost) else "cost ?"
+            val act = h.action.trim().let { if (it.isBlank()) "" else " · $it" }
+            String.format(Locale.US, "%s · %s · %s sh · %s%s", h.ticker, h.broker.ifBlank { "?" }, trimQty(h.shares), cost, act)
+        }
+    }
+
+    private fun trimQty(shares: Double): String {
+        return String.format(Locale.US, "%.4f", shares).trimEnd('0').trimEnd('.').ifBlank { "0" }
+    }
+
+    private fun formatRadar(hits: List<MonitorApi.RadarHit>): String {
+        if (hits.isEmpty()) return "Radar: empty"
+        return "Radar: " + hits.take(6).joinToString(" · ") { h ->
+            val eng = h.engine.trim().let { if (it.isBlank()) "" else " $it" }
+            "${h.ticker}$eng ${h.score.toInt()}"
+        }
+    }
+
     private fun formatRecentTrades(trades: List<MonitorApi.RecentTrade>): String {
         if (trades.isEmpty()) return "No recent trades"
         return trades.takeLast(8).joinToString("\n") { t ->
@@ -368,9 +392,39 @@ class MainActivity : AppCompatActivity() {
                 val controlsBit = if (status.controlsEnabled) "controls on" else "read-only"
                 val haltBit = if (status.halted) " · HALTED" else ""
                 val updatedBit = if (status.updatedAt.isNotBlank()) " · ${status.updatedAt}" else ""
+                val deskVer = status.version.ifBlank { status.app }.trim()
+                val deskBit = if (deskVer.isNotBlank()) " · desk $deskVer" else ""
                 binding.statusLine.text =
-                    "$tlsBit · ${status.mode.ifBlank { "—" }} · ${status.market.ifBlank { "—" }} · $controlsBit$haltBit$updatedBit"
+                    "$tlsBit · ${status.mode.ifBlank { "—" }} · ${status.market.ifBlank { "—" }} · $controlsBit$haltBit$deskBit$updatedBit"
+                if (status.exitBlocked.isEmpty()) {
+                    binding.exitBlockedLine.visibility = View.GONE
+                    binding.exitBlockedLine.text = ""
+                } else {
+                    binding.exitBlockedLine.visibility = View.VISIBLE
+                    binding.exitBlockedLine.text = "Exit blocked: " + status.exitBlocked.joinToString(" · ") {
+                        "${it.ticker} — ${it.state.ifBlank { "unsettled hold" }}"
+                    }
+                }
+                val sig = status.signalAlert
+                if (sig == null) {
+                    binding.signalLine.visibility = View.GONE
+                } else {
+                    binding.signalLine.visibility = View.VISIBLE
+                    val why = sig.reason.trim()
+                    binding.signalLine.text = "Signal: ${sig.ticker} · ${sig.engine} · score ${sig.score.toInt()}" +
+                        if (why.isNotBlank()) " — $why" else ""
+                }
                 binding.bannerLine.text = status.banner.ifBlank { "Waiting for desktop…" }
+                binding.holdingsLine.text = formatHoldings(status.holdings)
+                binding.radarLine.text = formatRadar(status.radar)
+                binding.capitalLine.text = status.capitalLine.ifBlank { "Capital: —" }
+                val digest = status.traderDigest.trim()
+                if (digest.isBlank()) {
+                    binding.traderLine.visibility = View.GONE
+                } else {
+                    binding.traderLine.visibility = View.VISIBLE
+                    binding.traderLine.text = digest.take(700)
+                }
                 binding.metricEquity.text = money(status.combinedEquity)
                 binding.metricCash.text = money(status.combinedCash)
                 binding.metricPnl.text = money(status.combinedPnl)
@@ -554,26 +608,34 @@ class MainActivity : AppCompatActivity() {
                 binding.btnHaltAll.isEnabled = status.controlsEnabled
                 val adv = status.advisor
                 val advPending = adv.pending.firstOrNull()
-                binding.advisorLine.text = if (adv.count > 0 && advPending != null) {
-                    val ai = advPending.aiBrief.trim()
-                    val aiTag = advPending.aiVerdict.trim().uppercase(Locale.US)
-                    val base = String.format(
-                        Locale.US,
-                        "Advisor: %d pending · top %s %s ~$%.0f (score %.0f)",
-                        adv.count,
-                        advPending.broker,
-                        advPending.ticker,
-                        advPending.dollars,
-                        advPending.score,
-                    )
-                    if (ai.isNotEmpty()) {
-                        val prefix = if (aiTag.isNotEmpty()) "[$aiTag] " else ""
-                        "$base\nAI: $prefix$ai"
-                    } else {
-                        "$base\nAI: analyzing…"
-                    }
-                } else {
+                advisorTopId = advPending?.id?.trim().orEmpty()
+                binding.advisorLine.text = if (adv.pending.isEmpty()) {
                     "Advisor: no pending proposals"
+                } else {
+                    val lines = mutableListOf(
+                        "Advisor: ${adv.count} pending",
+                    )
+                    adv.pending.forEach { p ->
+                        val tag = p.aiVerdict.trim().uppercase(Locale.US)
+                        val head = String.format(
+                            Locale.US,
+                            "%s %s ~$%.0f · score %.0f%s",
+                            p.broker.ifBlank { "?" },
+                            p.ticker.ifBlank { "?" },
+                            p.dollars,
+                            p.score,
+                            if (p.engine.isNotBlank()) " · ${p.engine}" else "",
+                        )
+                        val brief = p.aiBrief.trim().ifBlank { p.aiDetail.trim() }
+                        val ai = when {
+                            brief.isNotEmpty() && tag.isNotEmpty() -> "[$tag] $brief"
+                            brief.isNotEmpty() -> brief
+                            else -> "analyzing…"
+                        }
+                        lines += head
+                        lines += ai
+                    }
+                    lines.joinToString("\n")
                 }
                 binding.btnAdvisorApprove.isEnabled =
                     status.controlsEnabled && adv.count > 0
@@ -769,7 +831,8 @@ class MainActivity : AppCompatActivity() {
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
             val result = withContext(Dispatchers.IO) {
-                runCatching { MonitorApi.advisorAction(url, user, pass, pin, "", "approve") }
+                val proposalId = advisorTopId
+                runCatching { MonitorApi.advisorAction(url, user, pass, pin, proposalId, "approve") }
                     .getOrElse { MonitorApi.AutoResult(false, it.message) }
             }
             Toast.makeText(

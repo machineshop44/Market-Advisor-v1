@@ -7634,6 +7634,23 @@ class MarketAdvisorGUI(QMainWindow):
             except Exception:
                 pass
 
+    def _remember_portfolio_action(self, broker, ticker, action):
+        cache = getattr(self, "_portfolio_action_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._portfolio_action_cache = cache
+        key = (str(broker or "").strip(), str(ticker or "").replace("-USD", "").upper().strip())
+        if key[1]:
+            cache[key] = str(action or "")[:80]
+
+    def _monitor_holdings_payload(self, limit=16):
+        assets = getattr(self, "_last_portfolio_assets", None) or []
+        actions = getattr(self, "_portfolio_action_cache", None) or {}
+        try:
+            return monitor.compact_holdings(assets, actions, limit=limit)
+        except Exception:
+            return []
+
     def publish_monitor_status(self):
         """Push a read-only snapshot to the web monitor (safe to call often)."""
         try:
@@ -7790,6 +7807,7 @@ class MarketAdvisorGUI(QMainWindow):
                 "recent_trades": trades,
                 "recent_log": list(getattr(self, "_recent_log_lines", []) or [])[-40:],
                 "holdings_count": holdings_count,
+                "holdings": self._monitor_holdings_payload(),
                 "cluster_heat": getattr(self, "_last_cluster_heat", []) or [],
                 "protective_health": getattr(self, "_last_protective_health", {}) or {},
                 "portfolio_heat": getattr(self, "_last_portfolio_heat", {}) or {},
@@ -18936,6 +18954,7 @@ class MarketAdvisorGUI(QMainWindow):
             self.portfolio_table.setItem(row, 8, table_item("Not Traded"))
         table_end_fill(self.portfolio_table)
         self._last_portfolio_assets = list(assets)
+        self._portfolio_action_cache = {}
         try:
             self._refresh_cb_basis_chip()
         except Exception:
@@ -18964,6 +18983,7 @@ class MarketAdvisorGUI(QMainWindow):
             action_item = table_item(action)
             self.apply_color_formatting(action_item, action)
             self.portfolio_table.setItem(row, 7, action_item)
+            self._remember_portfolio_action(broker_name, ticker, action)
             return
 
     def manual_score_portfolio(self):
@@ -18985,6 +19005,10 @@ class MarketAdvisorGUI(QMainWindow):
             action_item = table_item(action)
             self.apply_color_formatting(action_item, action)
             self.portfolio_table.setItem(row, 7, action_item)
+            b_item = self.portfolio_table.item(row, 0)
+            t_item = self.portfolio_table.item(row, 1)
+            if b_item and t_item:
+                self._remember_portfolio_action(b_item.text(), t_item.text(), action)
         self.set_working_state(False)
 
     def calculate_order_sizing(self, current_bp, asset_type="", entry_price=0.0, equity=None,

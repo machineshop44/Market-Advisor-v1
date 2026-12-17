@@ -397,6 +397,43 @@ def _require_auth_for_controls(handler):
     return _check_auth(handler)
 
 
+def compact_holdings(assets, actions=None, limit=16):
+    """Short book for the companion. No order entry — ticker, size, cost, desk action."""
+    actions = actions or {}
+    rows = []
+    for raw in assets or []:
+        if not isinstance(raw, dict):
+            continue
+        ticker = str(raw.get("ticker") or "").replace("-USD", "").upper().strip()
+        if not ticker:
+            continue
+        broker = str(raw.get("broker") or "").strip()
+        try:
+            shares = float(raw.get("shares") or 0)
+        except (TypeError, ValueError):
+            shares = 0.0
+        try:
+            cost = float(raw.get("cost") or 0)
+        except (TypeError, ValueError):
+            cost = 0.0
+        action = (
+            actions.get((broker, ticker))
+            or actions.get(ticker)
+            or raw.get("action")
+            or ""
+        )
+        rows.append({
+            "broker": broker,
+            "ticker": ticker,
+            "shares": shares,
+            "cost": round(cost, 4) if cost and cost > 0 else 0,
+            "action": str(action or "")[:80],
+        })
+        if len(rows) >= max(1, int(limit)):
+            break
+    return rows
+
+
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -476,6 +513,15 @@ HTML_PAGE = """<!DOCTYPE html>
     display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px;
     font-size: 0.65rem; font-weight: 700; background: #3a1515; color: var(--red);
   }
+  .rowbtns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .btn {
+    border: 0; border-radius: 6px; padding: 8px 12px; font-weight: 700; cursor: pointer;
+    background: var(--accent); color: #fff; font-size: 0.82rem;
+  }
+  .btn.ghost { background: #22262e; color: var(--text); border: 1px solid var(--line); }
+  .btn.danger { background: #B71C1C; color: #fff; }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .mini { font-size: 0.88rem; line-height: 1.45; font-weight: 500; white-space: pre-wrap; }
 
   @media (min-width: 640px) {
     body { padding: 20px; }
@@ -505,9 +551,40 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <div class="banner" id="banner">Waiting for app…</div>
   <div class="banner" id="exit_blocked" style="display:none;border-color:#FF5252;color:#FF5252"></div>
+  <div class="banner" id="signal_alert" style="display:none"></div>
   <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-    <button id="halt_btn" style="background:#B71C1C;color:#fff;border:0;padding:8px 14px;border-radius:6px;font-weight:700;cursor:pointer">HALT ALL</button>
+    <button id="halt_btn" class="btn danger" type="button">HALT ALL</button>
+    <button id="eod_btn" class="btn ghost" type="button" data-act="eod">Run EOD check</button>
     <span id="risk_bits" class="label" style="opacity:.85">—</span>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <div class="label">Overnight</div>
+    <div id="overnight" class="mini">—</div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <div class="label">Holdings</div>
+    <div id="holdings" class="mini">—</div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <div class="label">Radar</div>
+    <div id="radar" class="mini">—</div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <div class="label">Capital · Trader</div>
+    <div id="capital" class="mini">—</div>
+    <div id="trader" class="cluster-held" style="margin-top:6px;white-space:pre-wrap">—</div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <div class="label">Advisor</div>
+    <div id="advisor" class="mini">—</div>
+    <div class="rowbtns">
+      <button id="advisor_reject_all" class="btn ghost" type="button" data-act="reject-all">Reject all</button>
+    </div>
   </div>
 
   <div class="card" style="margin-top:14px">
@@ -564,6 +641,58 @@ function money(n){
 }
 function pnlClass(n){ const x=Number(n||0); return x>0.001?'pos':(x<-0.001?'neg':'neu'); }
 function pill(on){ return on ? '<span class="pill on">ON</span>' : '<span class="pill off">OFF</span>'; }
+function esc(s){
+  return String(s==null?'':s).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+async function postControl(path, body){
+  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{})});
+  let j = {};
+  try { j = await r.json(); } catch(e) {}
+  if(!r.ok || j.ok===false) throw new Error(j.error || ('HTTP '+r.status));
+  return j;
+}
+function bindDeskClicks(){
+  if(document.body.dataset.deskBound) return;
+  document.body.dataset.deskBound = '1';
+  document.body.addEventListener('click', function(ev){
+    var t = ev.target;
+    if(!t || !t.getAttribute) return;
+    var kind = t.getAttribute('data-act');
+    if(!kind || t.disabled) return;
+    ev.preventDefault();
+    handleAct(t, kind);
+  });
+}
+async function handleAct(t, kind){
+  try{
+    if(kind==='arm'){
+      var broker = t.getAttribute('data-broker') || '';
+      var want = t.getAttribute('data-want')==='1';
+      if(!confirm((want?'Arm ':'Disarm ')+broker+'?')) return;
+      await postControl('/api/auto', {broker: broker, armed: want});
+    } else if(kind==='approve'){
+      var id = t.getAttribute('data-id') || '';
+      var label = t.getAttribute('data-label') || 'this proposal';
+      if(!confirm('Ask the advisor to approve '+label+'?')) return;
+      await postControl('/api/advisor/approve', {id: id, action: 'approve'});
+    } else if(kind==='reject'){
+      var rid = t.getAttribute('data-id') || '';
+      var rlabel = t.getAttribute('data-label') || 'this proposal';
+      if(!rid){ alert('Missing proposal id'); return; }
+      if(!confirm('Reject '+rlabel+'?')) return;
+      await postControl('/api/advisor/approve', {id: rid, action: 'reject'});
+    } else if(kind==='reject-all'){
+      if(!confirm('Reject all pending advisor proposals?')) return;
+      await postControl('/api/advisor/approve', {id: '', action: 'reject_all'});
+    } else if(kind==='eod'){
+      if(!confirm('Run the pre-close protective checklist on the desktop?')) return;
+      await postControl('/api/eod/run', {});
+    }
+    refresh();
+  }catch(e){ alert(String(e.message||e)); }
+}
 function brokerNames(d){
   const bal = d.balances || {};
   const names = Object.keys(bal).filter(k => k !== 'combined');
@@ -605,14 +734,115 @@ async function refresh(){
     p.textContent = money(c.day_pnl);
     p.className = 'value ' + pnlClass(c.day_pnl);
 
+    const controls = !!d.controls_enabled;
+    bindDeskClicks();
+    const eodBtn = document.getElementById('eod_btn');
+    const rejectAllBtn = document.getElementById('advisor_reject_all');
+    if(eodBtn) eodBtn.disabled = !controls;
+    if(rejectAllBtn) rejectAllBtn.disabled = !controls;
+    const sig = document.getElementById('signal_alert');
+    if(sig){
+      const sa = d.signal_alert || null;
+      if(sa && sa.ticker){
+        sig.style.display = 'block';
+        sig.textContent = 'Signal: '+(sa.ticker||'?')+' · '+(sa.engine||'')+
+          ' · score '+(sa.score!=null?sa.score:'—')+
+          (sa.reason?(' — '+sa.reason):'');
+      } else {
+        sig.style.display = 'none';
+        sig.textContent = '';
+      }
+    }
+    const oc = d.overnight_scorecard || {};
+    const ocHost = document.getElementById('overnight');
+    if(ocHost){
+      if(oc.grade){
+        ocHost.textContent = (oc.grade||'?')+' — '+(oc.label||'Overnight')+
+          (oc.tip?('\\n'+oc.tip):'')+
+          ((oc.risks&&oc.risks.length)?('\\n'+oc.risks.join(' · ')):'');
+      } else ocHost.textContent = '—';
+    }
+    const holdHost = document.getElementById('holdings');
+    if(holdHost){
+      const holds = d.holdings || [];
+      if(!holds.length){
+        holdHost.textContent = 'No holdings published yet';
+      } else {
+        holdHost.innerHTML = holds.map(function(h){
+          var cost = Number(h.cost||0);
+          var costTxt = cost>0 ? money(cost) : 'cost ?';
+          var act = h.action ? (' · '+esc(h.action)) : '';
+          return esc(h.ticker||'?')+' · '+esc(h.broker||'?')+' · '+
+            Number(h.shares||0)+' sh · '+costTxt+act;
+        }).join('<br>');
+      }
+    }
+    const radarHost = document.getElementById('radar');
+    if(radarHost){
+      const hits = (d.desk_radar || []).slice(0, 8);
+      radarHost.innerHTML = hits.length ? hits.map(function(h){
+        return esc(h.ticker||'?')+' · '+esc(h.engine||'')+' · '+
+          Number(h.score||0).toFixed(0)+
+          (h.broker?(' · '+esc(h.broker)):'')+
+          (h.reason?(' — '+esc(h.reason)):'');
+      }).join('<br>') : 'Radar empty';
+    }
+    const capHost = document.getElementById('capital');
+    const traderHost = document.getElementById('trader');
+    if(capHost){
+      const cap = d.capital_planner || {};
+      if(cap.ticker){
+        var skip = cap.skip_reason ? (' · '+cap.skip_reason) : '';
+        capHost.textContent = 'Capital ['+cap.ticker+']: deploy '+money(cap.deployable)+
+          ' · aim '+money(cap.aim)+skip;
+      } else capHost.textContent = 'Capital: —';
+    }
+    if(traderHost){
+      const digest = ((d.trader||{}).digest) || '';
+      traderHost.textContent = String(digest).slice(0, 700) || '—';
+    }
+    const advHost = document.getElementById('advisor');
+    if(advHost){
+      const adv = d.advisor || {};
+      const pending = adv.pending || [];
+      if(!pending.length){
+        advHost.textContent = 'No pending proposals';
+      } else {
+        advHost.innerHTML = pending.map(function(p){
+          var label = (p.broker||'?')+' '+(p.ticker||'?');
+          var brief = p.ai_brief || p.ai_detail || '';
+          var verdict = p.ai_verdict ? ('['+p.ai_verdict+'] ') : '';
+          var btns = '';
+          if(controls && p.id){
+            btns = '<div class="rowbtns">'+
+              '<button class="btn" type="button" data-act="approve" data-id="'+esc(p.id)+
+              '" data-label="'+esc(label)+'">Approve</button>'+
+              '<button class="btn ghost" type="button" data-act="reject" data-id="'+esc(p.id)+
+              '" data-label="'+esc(label)+'">Reject</button></div>';
+          }
+          return '<div style="margin-top:8px"><b>'+esc(label)+'</b> · ~'+
+            money(p.dollars)+' · score '+Number(p.score||0).toFixed(0)+
+            (p.engine?(' · '+esc(p.engine)):'')+
+            (brief?('<div class="cluster-held">'+esc(verdict+brief)+'</div>'):'')+
+            btns+'</div>';
+        }).join('');
+      }
+    }
+
     const names = brokerNames(d);
     const autoHost = document.getElementById('auto_cards');
     autoHost.innerHTML = '';
     names.forEach(n=>{
+      const on = !!(d.auto_trader||{})[n];
       const card = document.createElement('div');
       card.className = 'card';
-      card.innerHTML = '<div class="label">'+n+' Auto</div><div class="value sm">'+
-        pill(!!(d.auto_trader||{})[n])+'</div>';
+      var arm = '';
+      if(controls){
+        arm = '<div class="rowbtns"><button class="btn ghost" type="button" data-act="arm" data-broker="'+
+          esc(n)+'" data-want="'+(on?'0':'1')+'">'+(on?'Disarm':'Arm')+'</button></div>';
+      }
+      card.innerHTML = '<div class="label">'+esc(n)+' Auto</div><div class="value sm">'+
+        pill(on)+'</div>'+arm;
       autoHost.appendChild(card);
     });
     const bHost = document.getElementById('broker_cards');

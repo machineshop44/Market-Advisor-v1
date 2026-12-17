@@ -36,7 +36,7 @@
     <string name="recent_trades_section">Recent Trades</string>
     <string name="queue_prefix">Queue:</string>
     <string name="pull_to_refresh">Pull down to refresh</string>
-    <string name="compat_note">Desktop 1.42.14+</string>
+    <string name="compat_note">live desk version on connect</string>
     <string name="reauth_etrade">Reauth E*TRADE</string>
     <string name="reauth_robinhood">Reauth Robinhood</string>
     <string name="reauth_title">E*TRADE reauthorization</string>

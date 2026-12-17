@@ -14,12 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.3"
+__version__ = "1.46.4"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "E*TRADE OVERNIGHT session skip waits until 9:30 ET, not the 2h overnight park; "
-    "decision-journal archives prune at boot."
+    "Companion page shows the portfolio book, radar, capital, and advisor approve; "
+    "arm stays on the existing control API."
 )
 
 

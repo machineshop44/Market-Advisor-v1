@@ -21,6 +21,7 @@ import javax.net.ssl.X509TrustManager
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Locale
 
 class MonitorApiException(
     message: String,
@@ -157,6 +158,7 @@ object MonitorApi {
         val engine: String = "",
         val aiVerdict: String = "",
         val aiBrief: String = "",
+        val aiDetail: String = "",
     )
 
     data class AdvisorInfo(
@@ -203,6 +205,32 @@ object MonitorApi {
         val updatedAt: String = "",
         val app: String = "",
         val version: String = "",
+        val exitBlocked: List<ExitBlocked> = emptyList(),
+        val holdings: List<Holding> = emptyList(),
+        val radar: List<RadarHit> = emptyList(),
+        val capitalLine: String = "",
+        val traderDigest: String = "",
+    )
+
+    data class ExitBlocked(
+        val ticker: String = "",
+        val state: String = "",
+    )
+
+    data class Holding(
+        val broker: String = "",
+        val ticker: String = "",
+        val shares: Double = 0.0,
+        val cost: Double = 0.0,
+        val action: String = "",
+    )
+
+    data class RadarHit(
+        val ticker: String = "",
+        val engine: String = "",
+        val broker: String = "",
+        val score: Double = 0.0,
+        val reason: String = "",
     )
 
     data class AutoResult(val ok: Boolean, val error: String?, val lockoutSeconds: Int? = null)
@@ -630,6 +658,7 @@ object MonitorApi {
                         engine = o.optString("engine", ""),
                         aiVerdict = o.optString("ai_verdict", ""),
                         aiBrief = o.optString("ai_brief", ""),
+                        aiDetail = o.optString("ai_detail", ""),
                     )
                 }
             }
@@ -653,6 +682,68 @@ object MonitorApi {
         } else {
             OvernightScorecard()
         }
+
+        val exitBlocked = mutableListOf<ExitBlocked>()
+        val blockedArr = json.optJSONArray("exit_blocked")
+        if (blockedArr != null) {
+            for (i in 0 until blockedArr.length()) {
+                val o = blockedArr.optJSONObject(i) ?: continue
+                val ticker = o.optString("ticker", "").trim()
+                if (ticker.isBlank()) continue
+                exitBlocked += ExitBlocked(
+                    ticker = ticker,
+                    state = o.optString("state", "unsettled hold"),
+                )
+            }
+        }
+
+        val holdings = mutableListOf<Holding>()
+        val holdArr = json.optJSONArray("holdings")
+        if (holdArr != null) {
+            for (i in 0 until holdArr.length()) {
+                val o = holdArr.optJSONObject(i) ?: continue
+                val ticker = o.optString("ticker", "").trim()
+                if (ticker.isBlank()) continue
+                holdings += Holding(
+                    broker = o.optString("broker", ""),
+                    ticker = ticker,
+                    shares = o.optDouble("shares", 0.0),
+                    cost = o.optDouble("cost", 0.0),
+                    action = o.optString("action", ""),
+                )
+            }
+        }
+
+        val radar = mutableListOf<RadarHit>()
+        val radarArr = json.optJSONArray("desk_radar")
+        if (radarArr != null) {
+            val n = minOf(radarArr.length(), 8)
+            for (i in 0 until n) {
+                val o = radarArr.optJSONObject(i) ?: continue
+                val ticker = o.optString("ticker", "").trim()
+                if (ticker.isBlank()) continue
+                radar += RadarHit(
+                    ticker = ticker,
+                    engine = o.optString("engine", ""),
+                    broker = o.optString("broker", ""),
+                    score = o.optDouble("score", 0.0),
+                    reason = o.optString("reason", ""),
+                )
+            }
+        }
+
+        val cap = json.optJSONObject("capital_planner")
+        val capitalLine = if (cap != null && cap.optString("ticker", "").isNotBlank()) {
+            val tick = cap.optString("ticker", "")
+            val dep = cap.optDouble("deployable", 0.0)
+            val aim = cap.optDouble("aim", 0.0)
+            val skip = cap.optString("skip_reason", "").trim()
+            val base = String.format(Locale.US, "Capital [%s]: deploy $%,.2f · aim $%,.2f", tick, dep, aim)
+            if (skip.isNotBlank()) "$base · $skip" else base
+        } else {
+            ""
+        }
+        val traderDigest = json.optJSONObject("trader")?.optString("digest", "")?.trim().orEmpty()
 
         return Status(
             controlsEnabled = json.optBoolean("controls_enabled", false),
@@ -685,6 +776,11 @@ object MonitorApi {
             updatedAt = json.optString("updated_at", ""),
             app = json.optString("app", ""),
             version = json.optString("version", ""),
+            exitBlocked = exitBlocked,
+            holdings = holdings,
+            radar = radar,
+            capitalLine = capitalLine,
+            traderDigest = traderDigest,
         )
     }
 
