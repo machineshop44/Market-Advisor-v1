@@ -203,6 +203,9 @@ def sell_fail_ttl_for_status(status, *, default_ttl=1800) -> int:
     # Ghost / sync lag positions: hammering every 30m burns log + API.
     if "insufficient_fund" in low or "insufficient balance" in low:
         return max(int(default_ttl or 1800), 6 * 3600)  # ≥6h
+    # Overnight ETF-only: next ET window is 4:00 pre-market EXTENDED, not 9:30.
+    if "overnight etf" in low or "exto etf" in low:
+        return max(20 * 60, _seconds_until_et(4, 0))
     # Closed E*TRADE session before the generic "overnight" word. The session
     # label OVERNIGHT contains that word, and it was taking the 2h park
     # instead of waiting until 9:30 ET.

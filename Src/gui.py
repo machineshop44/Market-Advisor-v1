@@ -3272,8 +3272,8 @@ class MarketAdvisorGUI(QMainWindow):
             "crypto" in str(asset_type or "").lower()
             or str(ticker).upper() in KNOWN_CRYPTOS
         )
-        # Refresh RH equity session at place-time (cycle-start flags go stale at 9:30).
-        if (not is_crypto_buy) and broker_name == "Robinhood":
+        # Refresh equity session at place-time (cycle-start flags go stale at 9:30).
+        if (not is_crypto_buy) and broker_name in ("Robinhood", "E*TRADE"):
             _flags = _auto_cycle.order_session_flags(broker_name, sess)
             use_ext_hours = bool(_flags["use_ext"])
             market_hours = str(_flags["market_hours"])
@@ -3687,9 +3687,9 @@ class MarketAdvisorGUI(QMainWindow):
                 # Bare reason has no "Skipped:" — backoff never armed and the
                 # same weekend TTP skip re-hit the API every portfolio pulse.
                 return _auto_cycle.etrade_session_skip_status(why)
-        # Refresh RH equity session at place-time so premarket EXTENDED flags
+        # Refresh equity session at place-time so premarket EXTENDED flags
         # do not leak into the first RTH tick (hours mismatch → 30m sell backoff).
-        if (not is_crypto_pre) and broker_name == "Robinhood":
+        if (not is_crypto_pre) and broker_name in ("Robinhood", "E*TRADE"):
             _flags = _auto_cycle.order_session_flags(broker_name, sess)
             use_ext_hours = bool(_flags["use_ext"])
             market_hours = str(_flags["market_hours"])
@@ -7976,12 +7976,14 @@ class MarketAdvisorGUI(QMainWindow):
 
     def get_equity_session_info(self):
         """
-        Robinhood 24 Hour Market map (Eastern Time). E*TRADE still places
-        only in REGULAR; it shares this clock for the label and the PDT date.
+        Shared Eastern equity clock (RH 24h Market + E*TRADE session map).
           REGULAR   9:30 until the regular close — fractionals OK
-          EXTENDED  7:00–9:30 and 16:00–20:00 — fractionals until 19:30
-          OVERNIGHT Sunday 20:00 through Friday 07:00 blocks — whole shares, all_day_hours
+          EXTENDED  7:00–9:30 and 16:00–20:00 — RH fractionals until 19:30;
+                    E*TRADE sends marketSession=EXTENDED (limit)
+          OVERNIGHT Sunday 20:00 through Friday 07:00 — RH whole-share all_day;
+                    E*TRADE EXTO 20:00–04:00 (22 ETFs) then EXTENDED 04:00–07:00
           WEEKEND   Saturday, Sunday before 20:00, Friday from 20:00
+        Coinbase crypto is 24/7 and ignores this clock.
         """
         from market_calendar import equity_session_info
         return equity_session_info(self._now_et())

@@ -272,8 +272,9 @@ class TestCycleBookExtract(unittest.TestCase):
         self.assertFalse(rh["allow_fractional"])
         self.assertTrue(et["allow_fractional"])
         self.assertTrue(cb["allow_fractional"])
-        # ET equity XML stays REGULAR until extended hours are proven — use_ext off
-        self.assertFalse(et["use_ext"])
+        # ET now maps EXTENDED/OVERNIGHT; Coinbase still ignores equity ext flags
+        self.assertTrue(et["use_ext"])
+        self.assertTrue(et["et_equity_session_ok"])
         self.assertFalse(cb["use_ext"])
 
         overnight = {

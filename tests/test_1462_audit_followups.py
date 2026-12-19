@@ -14,23 +14,28 @@ def test_weekend_skip_backs_off_until_open():
     assert ok is False
     status = ac.etrade_session_skip_status(why)
     assert status.startswith("Skipped:")
-    assert "REGULAR-only" in status
+    assert "equities idle" in status.lower()
     assert ac.sell_status_should_backoff(status)
     assert alu.sell_fail_ttl_for_status(status) >= 30 * 60
 
 
-def test_overnight_label_uses_session_ttl_not_two_hour_park():
-    """Session label OVERNIGHT contains the word overnight. That must not win."""
-    ok, why = ac.etrade_equity_session_ok({"label": "OVERNIGHT"})
-    assert ok is False
-    status = ac.etrade_session_skip_status(why)
-    assert "overnight" in status.lower()
-    assert "equities idle" in status.lower()
+def test_overnight_etf_skip_waits_for_premarket_not_two_hour_park():
+    """Overnight ETF-only skip must not take the generic 2h overnight park."""
+    ok, _ = ac.etrade_equity_session_ok({"label": "OVERNIGHT"})
+    assert ok is True
+    status = (
+        "Skipped: SMCI not on E*TRADE overnight ETF list "
+        "(EXTO ETF-only until stocks open)"
+    )
+    assert ac.sell_status_should_backoff(status)
+    until_pre = max(20 * 60, alu._seconds_until_et(4, 0))
+    assert alu.sell_fail_ttl_for_status(status) == until_pre
+    idle = ac.etrade_session_skip_status("E*TRADE equities idle in WEEKEND")
     until_open = max(30 * 60, alu._seconds_until_et(9, 30))
-    assert alu.sell_fail_ttl_for_status(status) == until_open
+    assert alu.sell_fail_ttl_for_status(idle) == until_open
     plain = "Skipped: Overnight/late session — RH blocks fractional equity sells"
     assert alu.sell_fail_ttl_for_status(plain) >= 2 * 3600
-    assert alu.sell_fail_ttl_for_status(plain) != until_open or until_open >= 2 * 3600
+    assert alu.sell_fail_ttl_for_status(plain) != until_pre or until_pre >= 2 * 3600
 
 
 def test_local_brief_keeps_overnight_behind_desk_mode():

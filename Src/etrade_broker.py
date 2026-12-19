@@ -32,6 +32,62 @@ KEYRING_SERVICE = "MarketAdvisor.ETrade"
 FRACTIONAL_DECIMALS = 3
 MIN_EQUITY_NOTIONAL = 5.0
 
+# E*TRADE overnight (EXTO) is still ETF-only as of Dec 2026; stocks planned early 2027.
+# Source: etrade.com ETF 24-hour list + Extended Hours Trading Agreement.
+ETRADE_OVERNIGHT_ETFS = frozenset({
+    "SPY", "QQQ", "DIA", "GLD", "USO", "TLT", "SLV", "UNG", "IWM", "SH",
+    "AGG", "DOG", "EFA", "EWA", "EWJ", "IJH", "PSQ", "RWM", "VTI", "XLE",
+    "XLF", "XLK",
+})
+
+
+def etrade_symbol(ticker) -> str:
+    return str(ticker or "").replace("-USD", "").upper().strip()
+
+
+def etrade_overnight_eligible(ticker) -> bool:
+    return etrade_symbol(ticker) in ETRADE_OVERNIGHT_ETFS
+
+
+def resolve_etrade_market_session(session_label, *, now_et=None, ticker="") -> tuple[str, str]:
+    """
+    Map the shared equity clock → E*TRADE marketSession.
+    Returns (session, skip_reason). Empty skip_reason means placeable.
+
+    REGULAR → REGULAR
+    EXTENDED → EXTENDED (pre/post)
+    OVERNIGHT → EXTO from 20:00–04:00 ET; EXTENDED from 04:00–07:00 (ET pre-market)
+    WEEKEND / HOLIDAY / CLOSED → blocked
+    EXTO also requires the overnight ETF allow-list when ticker is set.
+    """
+    label = str(session_label or "").upper().strip()
+    if label == "REGULAR":
+        return "REGULAR", ""
+    if label == "EXTENDED":
+        return "EXTENDED", ""
+    if label in ("WEEKEND", "HOLIDAY", "CLOSED"):
+        return "", f"Skipped: E*TRADE equities idle in {label or '?'}"
+    if label == "OVERNIGHT":
+        hour = None
+        if now_et is not None:
+            try:
+                hour = float(getattr(now_et, "hour", 0)) + float(getattr(now_et, "minute", 0)) / 60.0
+            except Exception:
+                hour = None
+        # Shared clock calls 04:00–07:00 OVERNIGHT (RH all-day); E*TRADE pre-market is EXTENDED.
+        if hour is not None and 4.0 <= hour < 7.0:
+            return "EXTENDED", ""
+        if ticker and not etrade_overnight_eligible(ticker):
+            return (
+                "",
+                f"Skipped: {etrade_symbol(ticker)} not on E*TRADE overnight ETF list "
+                f"(EXTO ETF-only until stocks open)",
+            )
+        return "EXTO", ""
+    if not label:
+        return "", "Skipped: E*TRADE equity session unknown"
+    return "", f"Skipped: E*TRADE equities idle in {label}"
+
 
 def _keyring_set(name, value):
     if keyring is None or not name:
@@ -280,7 +336,8 @@ class ETradeAdapter(BaseBroker):
         self.supports_crypto = False
         # The API can't sell <1 share, so fractional buys leave unsellable dust (PLUG 0.001).
         self.supports_fractional_equities = False
-        self.supports_extended_hours = False  # deferred phase
+        # EXTENDED + EXTO (overnight ETF list). See resolve_etrade_market_session.
+        self.supports_extended_hours = True
         self.supports_options = False
         # GTC sell-stop on whole shares; fractional remainder stays on software TTP.
         self.supports_protective_stops = True
@@ -651,30 +708,56 @@ class ETradeAdapter(BaseBroker):
         clean = str(ticker).upper().replace("-USD", "")
         return clean in CRYPTO_TICKERS
 
-    def _regular_session_required(self, use_ext_hours, market_hours):
+    def _resolve_order_session(self, session_label, use_ext_hours, market_hours, ticker=""):
         """
-        Until supports_extended_hours is proven, never emit orders outside RTH.
-        Sending marketSession=REGULAR while the street is EXTENDED yields:
-          Extended hours and market hours mismatch
+        Pick marketSession for this place. Extended/overnight need the shared
+        clock label; legacy callers that only set use_ext still map to EXTENDED.
         """
-        if self.supports_extended_hours:
-            return True, ""
+        if not self.supports_extended_hours:
+            mh = str(market_hours or "").strip().lower()
+            if mh and mh not in ("regular_hours", "regular", ""):
+                return (
+                    "",
+                    f"Skipped: E*TRADE REGULAR-only (clock {market_hours}; "
+                    f"avoids Extended hours / market hours mismatch)",
+                )
+            if bool(use_ext_hours):
+                return (
+                    "",
+                    "Skipped: E*TRADE REGULAR-only (extended flag set; "
+                    "avoids Extended hours / market hours mismatch)",
+                )
+            label = str(session_label or "").upper()
+            if label and label != "REGULAR":
+                return (
+                    "",
+                    f"Skipped: E*TRADE equities idle in {label} "
+                    f"(API REGULAR-only; avoids hours mismatch)",
+                )
+            return "REGULAR", ""
+
+        label = str(session_label or "").upper().strip()
+        now_et = None
+        try:
+            from datetime import datetime
+            try:
+                from zoneinfo import ZoneInfo
+                now_et = datetime.now(ZoneInfo("America/New_York"))
+            except Exception:
+                now_et = datetime.now()
+        except Exception:
+            now_et = None
+
+        if label:
+            return resolve_etrade_market_session(label, now_et=now_et, ticker=ticker)
+
+        # No label — fall back to flags from the caller.
         mh = str(market_hours or "").strip().lower()
-        if mh and mh not in ("regular_hours", "regular", ""):
-            return (
-                False,
-                f"Skipped: E*TRADE REGULAR-only (clock {market_hours}; "
-                f"avoids Extended hours / market hours mismatch)",
-            )
-        # Callers may pass market_hours=regular_hours even in EXTENDED (legacy).
-        # Prefer explicit use_ext only when extended is unsupported.
-        if bool(use_ext_hours):
-            return (
-                False,
-                "Skipped: E*TRADE REGULAR-only (extended flag set; "
-                "avoids Extended hours / market hours mismatch)",
-            )
-        return True, ""
+        if mh in ("all_day_hours", "overnight", "exto"):
+            return resolve_etrade_market_session("OVERNIGHT", now_et=now_et, ticker=ticker)
+        if bool(use_ext_hours) or mh in ("extended_hours", "extended"):
+            return "EXTENDED", ""
+        return "REGULAR", ""
 
     def place_buy_order(self, ticker, asset_type, price, trade_dollars, offset_pct, use_ext_hours,
                         market_hours="regular_hours", allow_fractional=True, session_label=None):
@@ -685,17 +768,11 @@ class ETradeAdapter(BaseBroker):
             return reason, 0.0, None
         if not self.is_connected or not self.client or not self.account_id_key:
             return "E*TRADE not connected", 0.0, None
-        label = str(session_label or "").upper()
-        if label and label != "REGULAR" and not self.supports_extended_hours:
-            return (
-                f"Skipped: E*TRADE equities idle in {label} "
-                f"(API REGULAR-only; avoids hours mismatch)",
-                0.0,
-                None,
-            )
-        sess_ok, sess_why = self._regular_session_required(use_ext_hours, market_hours)
-        if not sess_ok:
-            return sess_why, 0.0, None
+        market_session, sess_why = self._resolve_order_session(
+            session_label, use_ext_hours, market_hours, ticker=ticker,
+        )
+        if not market_session:
+            return sess_why or "Skipped: E*TRADE session blocked", 0.0, None
 
         price = float(price or 0) or self.get_live_price(ticker)
         dollars = float(trade_dollars or 0)
@@ -717,20 +794,30 @@ class ETradeAdapter(BaseBroker):
         if qty < 1.0 and not frac:
             return "Fractional shares required for this size", 0.0, None
 
-        # Sub-1 share must be MARKET + day + regular session on E*TRADE
+        # API rejects fractional equity qty; never send MARKET into EXTENDED/EXTO.
         if qty < 1.0:
+            if market_session != "REGULAR":
+                return (
+                    f"Skipped: E*TRADE fractional buys need REGULAR (session {market_session})",
+                    0.0,
+                    None,
+                )
             price_type = "MARKET"
             limit_price = None
-            market_session = "REGULAR"
         else:
-            use_limit = float(offset_pct or 0) > 0
-            if use_limit:
+            off = float(offset_pct or 0)
+            if market_session in ("EXTENDED", "EXTO"):
+                # Extended Hours Agreement: limit + day only.
                 price_type = "LIMIT"
-                limit_price = round(price * (1.0 + float(offset_pct)), 2)
+                if off <= 0:
+                    off = 0.001
+                limit_price = round(price * (1.0 + off), 2)
+            elif off > 0:
+                price_type = "LIMIT"
+                limit_price = round(price * (1.0 + off), 2)
             else:
                 price_type = "MARKET"
                 limit_price = None
-            market_session = "EXTENDED" if (use_ext_hours and self.supports_extended_hours) else "REGULAR"
 
         client_order_id = uuid.uuid4().hex[:18]
         try:
@@ -819,16 +906,11 @@ class ETradeAdapter(BaseBroker):
             return reason, None
         if not self.is_connected or not self.client or not self.account_id_key:
             return "E*TRADE not connected", None
-        label = str(session_label or "").upper()
-        if label and label != "REGULAR" and not self.supports_extended_hours:
-            return (
-                f"Skipped: E*TRADE equities idle in {label} "
-                f"(API REGULAR-only; avoids hours mismatch)",
-                None,
-            )
-        sess_ok, sess_why = self._regular_session_required(use_ext_hours, market_hours)
-        if not sess_ok:
-            return sess_why, None
+        market_session, sess_why = self._resolve_order_session(
+            session_label, use_ext_hours, market_hours, ticker=ticker,
+        )
+        if not market_session:
+            return sess_why or "Skipped: E*TRADE session blocked", None
 
         # No native sell-all / close-position in E*TRADE equity XML — refresh live qty on full exit.
         if sell_all:
@@ -857,24 +939,26 @@ class ETradeAdapter(BaseBroker):
             qty = float(math.floor(qty))
         price = float(price or 0) or self.get_live_price(ticker)
 
-        if qty < 1.0:
+        off = float(offset_pct or 0)
+        if market_session in ("EXTENDED", "EXTO"):
+            price_type = "LIMIT"
+            if off <= 0:
+                off = 0.001
+            limit_price = math.floor(price * (1.0 - off) * 100.0) / 100.0
+            if limit_price > round(price - 0.01, 2):
+                limit_price = round(price - 0.01, 2)
+            limit_price = max(0.01, limit_price)
+        elif off > 0:
+            price_type = "LIMIT"
+            # Floor to the cent and sit ≥1¢ under the quote: round() put AMC 10/5
+            # exits at/above the bid → "Limit unfilled" loops on every TTP exit.
+            limit_price = math.floor(price * (1.0 - off) * 100.0) / 100.0
+            if limit_price > round(price - 0.01, 2):
+                limit_price = round(price - 0.01, 2)
+            limit_price = max(0.01, limit_price)
+        else:
             price_type = "MARKET"
             limit_price = None
-            market_session = "REGULAR"
-        else:
-            use_limit = float(offset_pct or 0) > 0
-            if use_limit:
-                price_type = "LIMIT"
-                # Floor to the cent and sit ≥1¢ under the quote: round() put AMC 10/5
-                # exits at/above the bid → "Limit unfilled" loops on every TTP exit.
-                limit_price = math.floor(price * (1.0 - float(offset_pct)) * 100.0) / 100.0
-                if limit_price > round(price - 0.01, 2):
-                    limit_price = round(price - 0.01, 2)
-                limit_price = max(0.01, limit_price)
-            else:
-                price_type = "MARKET"
-                limit_price = None
-            market_session = "EXTENDED" if (use_ext_hours and self.supports_extended_hours) else "REGULAR"
 
         client_order_id = uuid.uuid4().hex[:18]
         try:
@@ -906,9 +990,11 @@ class ETradeAdapter(BaseBroker):
                                     math.floor(live)
                                 )
                                 if qty < 1.0:
-                                    price_type = "MARKET"
-                                    limit_price = None
-                                    market_session = "REGULAR"
+                                    return (
+                                        f"Skipped: Dust below E*TRADE API min ({qty:g} sh <1 whole share — "
+                                        f"close in the E*TRADE app)",
+                                        None,
+                                    )
                                 preview_xml = build_equity_order_xml(
                                     client_order_id=client_order_id,
                                     symbol=ticker,

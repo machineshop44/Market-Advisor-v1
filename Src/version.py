@@ -14,12 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.4"
+__version__ = "1.46.5"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Companion page shows the portfolio book, radar, capital, and advisor approve; "
-    "arm stays on the existing control API."
+    "E*TRADE session map: EXTENDED + EXTO overnight ETF list; "
+    "Robinhood 24h and Coinbase 24/7 unchanged."
 )
 
 

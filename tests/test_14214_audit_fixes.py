@@ -15,24 +15,27 @@ import broker as br  # noqa: E402
 import monitor  # noqa: E402
 
 
-class TestEtRegularSessionGates(unittest.TestCase):
-    def test_order_session_flags_et_regular_only(self):
+class TestEtSessionGates(unittest.TestCase):
+    def test_order_session_flags_et_extended_passes(self):
         flags = ac.order_session_flags(
             "E*TRADE",
             {"label": "EXTENDED", "use_ext": True, "market_hours": "extended_hours"},
         )
-        self.assertFalse(flags["use_ext"])
-        self.assertEqual(flags["market_hours"], "regular_hours")
-        self.assertFalse(flags["et_equity_session_ok"])
+        self.assertTrue(flags["use_ext"])
+        self.assertEqual(flags["market_hours"], "extended_hours")
+        self.assertTrue(flags["et_equity_session_ok"])
 
-    def test_etrade_equity_session_ok_blocks_extended(self):
+    def test_etrade_equity_session_ok_allows_extended(self):
         ok, why = ac.etrade_equity_session_ok({"label": "EXTENDED"})
-        self.assertFalse(ok)
-        self.assertIn("REGULAR", why)
+        self.assertTrue(ok)
+        self.assertEqual(why, "")
         ok2, _ = ac.etrade_equity_session_ok({"label": "REGULAR"})
         self.assertTrue(ok2)
+        ok3, why3 = ac.etrade_equity_session_ok({"label": "WEEKEND"})
+        self.assertFalse(ok3)
+        self.assertIn("WEEKEND", why3)
 
-    def test_place_buy_skips_outside_regular_label(self):
+    def test_place_buy_skips_weekend_label(self):
         from etrade_broker import ETradeAdapter
 
         et = ETradeAdapter()
@@ -44,7 +47,7 @@ class TestEtRegularSessionGates(unittest.TestCase):
         status, spent, oid = et.place_buy_order(
             "SMCI", "stock", 40.0, 40.0, 0.005, False,
             market_hours="regular_hours",
-            session_label="EXTENDED",
+            session_label="WEEKEND",
         )
         self.assertIn("idle", status.lower())
         self.assertEqual(spent, 0.0)

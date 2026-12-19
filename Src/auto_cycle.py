@@ -2049,15 +2049,14 @@ def order_session_flags(broker_name: str, session: dict | None) -> dict:
             "market_hours": "regular_hours",
         }
     if "ETRADE" in bn or bn == "ET":
-        # ET API equity XML is REGULAR-only until supports_extended_hours is proven.
-        # Passing use_ext=True while still emitting REGULAR causes:
-        #   "Extended hours and market hours mismatch"
+        # EXTENDED → marketSession EXTENDED; OVERNIGHT → EXTO (ETF allow-list at place).
         label = str(sess.get("label") or "").upper()
+        tradeable = label in ("REGULAR", "EXTENDED", "OVERNIGHT")
         return {
             "allow_fractional": True,
-            "use_ext": False,
-            "market_hours": "regular_hours",
-            "et_equity_session_ok": label == "REGULAR",
+            "use_ext": bool(use_ext) and label != "REGULAR",
+            "market_hours": market_hours if label != "REGULAR" else "regular_hours",
+            "et_equity_session_ok": tradeable,
             "session_label": label or "?",
         }
     # Robinhood (default)
@@ -2070,15 +2069,22 @@ def order_session_flags(broker_name: str, session: dict | None) -> dict:
 
 def etrade_equity_session_ok(session: dict | None = None, *, broker=None) -> tuple[bool, str]:
     """
-    E*TRADE equities may only place when the shared clock is REGULAR, unless the
-    adapter has proven supports_extended_hours.
+    E*TRADE equities place in REGULAR, EXTENDED, and OVERNIGHT (EXTO ETF-only).
+    If broker.supports_extended_hours is False, REGULAR-only (legacy).
     Returns (ok, reason_if_blocked).
     """
-    if broker is not None and bool(getattr(broker, "supports_extended_hours", False)):
-        return True, ""
     label = ""
     if isinstance(session, dict):
         label = str(session.get("label") or "").upper()
+    extended_ok = True
+    if broker is not None:
+        extended_ok = bool(getattr(broker, "supports_extended_hours", False))
+    if extended_ok:
+        if label in ("REGULAR", "EXTENDED", "OVERNIGHT"):
+            return True, ""
+        if not label:
+            return False, "E*TRADE equity session unknown"
+        return False, f"E*TRADE equities idle in {label}"
     if label == "REGULAR":
         return True, ""
     if not label:
@@ -2094,7 +2100,7 @@ def etrade_session_skip_status(why: str) -> str:
     """Sell status for a closed E*TRADE session. Must start with Skipped: so backoff engages."""
     text = str(why or "").strip()
     if not text:
-        return "Skipped: E*TRADE equities idle (API REGULAR-only)"
+        return "Skipped: E*TRADE equities idle"
     if text.lower().startswith("skipped"):
         return text
     return f"Skipped: {text}"

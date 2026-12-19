@@ -150,13 +150,16 @@ def _session(
 
 def equity_session_info(now: datetime) -> dict:
     """
-    Robinhood 24 Hour Market clock in Eastern time.
+    Shared Eastern equity clock (Robinhood 24 Hour Market baseline).
 
     Sunday before 20:00, all Saturday, and Friday from 20:00: WEEKEND.
     Sunday 20:00 through Friday 07:00 overnight blocks: OVERNIGHT / all_day_hours,
-    whole shares. Extended stays 07:00–09:30 and 16:00–20:00. Regular is
+    whole shares on RH. Extended stays 07:00–09:30 and 16:00–20:00. Regular is
     09:30 until the regular close. Half days keep close→17:00, then closed
-    until 20:00. The exchange 20:00–21:00 pause is not a Robinhood close.
+    until 20:00. The NMS 20:00–21:00 pause is not a Robinhood close.
+
+    E*TRADE maps the same labels: REGULAR→REGULAR, EXTENDED→EXTENDED,
+    OVERNIGHT→EXTO (20:00–04:00 ETF-only) or EXTENDED (04:00–07:00 pre-market).
     """
     t = _clock_hours(now)
     wd = now.weekday()
