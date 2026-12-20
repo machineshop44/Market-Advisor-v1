@@ -14,11 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.6"
+__version__ = "1.46.7"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "HALT disarms on the click; flatten holdings and stop cancels leave the UI thread."
+    "Pen-test hardening: companion server CSRF, XSS, TLS-stall and slowloris fixes; "
+    "HALT keeps stops when the session is closed and clears arm intent."
 )
 
 

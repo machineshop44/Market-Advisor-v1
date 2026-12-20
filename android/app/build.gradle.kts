@@ -11,8 +11,8 @@ android {
         applicationId = "com.marketadvisor.companion"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "1.42.69"
+        versionCode = 27
+        versionName = "1.42.70"
     }
 
     buildTypes {

@@ -1,5 +1,6 @@
 import os
 import json
+import threading
 import time
 from datetime import datetime
 
@@ -2324,6 +2325,9 @@ def _check_hysteresis(ticker, current_price, is_crypto, broker_id):
 _state_dirty = False
 _last_state_save = 0.0
 _STATE_SAVE_MIN_INTERVAL = 3.0  # seconds — avoid writing JSON on every HOLD eval
+# Protective-order registry + state file are touched from the GUI thread AND worker threads
+# (HALT flatten cancels stops off-thread since 1.46.6). One re-entrant lock covers both.
+_STATE_LOCK = threading.RLock()
 
 
 def save_state(force=False):
@@ -2338,22 +2342,28 @@ def save_state(force=False):
     if not force and (now - _last_state_save) < _STATE_SAVE_MIN_INTERVAL:
         return
     try:
-        payload = {
-            "portfolio": _portfolio_memory,
-            "cooldown": _cooldown_memory,
-            "protective": _protective_orders,
-            "scale_in_counts": _scale_in_counts,
-            "scale_in_last_ts": _scale_in_last_ts,
-            "equity_dd": _equity_dd,
-            "regime_last_good": _regime_last_good,
-            "regime_broker_hourly": _broker_hourly_closes,
-            "rotate_day_counts": _rotate_day_counts,
-            "saved_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        _state_dirty = False
-        _last_state_save = now
+        with _STATE_LOCK:
+            payload = {
+                "portfolio": _portfolio_memory,
+                "cooldown": _cooldown_memory,
+                "protective": _protective_orders,
+                "scale_in_counts": _scale_in_counts,
+                "scale_in_last_ts": _scale_in_last_ts,
+                "equity_dd": _equity_dd,
+                "regime_last_good": _regime_last_good,
+                "regime_broker_hourly": _broker_hourly_closes,
+                "rotate_day_counts": _rotate_day_counts,
+                "saved_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            # Serialize first, then swap atomically: a crash or racing writer can no
+            # longer leave a truncated scoring_state.json (lost stops / TTP memory).
+            text = json.dumps(payload, indent=2)
+            tmp_path = f"{STATE_FILE}.{os.getpid()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp_path, STATE_FILE)
+            _state_dirty = False
+            _last_state_save = now
     except Exception as e:
         print(f"scoring save_state error: {e}")
 
@@ -3265,9 +3275,10 @@ def portfolio_buy_rank_adjust(ticker, held_tickers, holdings_meta=None, portfoli
 
 def get_protective_order(broker_id, ticker):
     bid = _normalize_broker_id(broker_id)
-    if bid not in _protective_orders:
-        _protective_orders[bid] = {}
-    return _protective_orders[bid].get(str(ticker).upper())
+    with _STATE_LOCK:
+        if bid not in _protective_orders:
+            _protective_orders[bid] = {}
+        return _protective_orders[bid].get(str(ticker).upper())
 
 
 def list_protective_orders(broker_id=None):
@@ -3277,10 +3288,11 @@ def list_protective_orders(broker_id=None):
         bids = [_normalize_broker_id(broker_id)]
     else:
         bids = list(_KNOWN_BROKER_IDS)
-    for bid in bids:
-        for ticker, info in (_protective_orders.get(bid) or {}).items():
-            if info:
-                out.append((bid, str(ticker).upper(), dict(info)))
+    with _STATE_LOCK:
+        for bid in bids:
+            for ticker, info in list((_protective_orders.get(bid) or {}).items()):
+                if info:
+                    out.append((bid, str(ticker).upper(), dict(info)))
     return out
 
 
@@ -3415,17 +3427,18 @@ def cluster_heat_snapshot(held_tickers):
 
 def set_protective_order(broker_id, ticker, order_info):
     bid = _normalize_broker_id(broker_id)
-    if bid not in _protective_orders:
-        _protective_orders[bid] = {}
     key = str(ticker).upper()
-    if order_info:
-        if isinstance(order_info, dict) and not order_info.get("set_at"):
-            order_info = dict(order_info)
-            order_info["set_at"] = time.time()
-        _protective_orders[bid][key] = order_info
-    else:
-        _protective_orders[bid].pop(key, None)
-    save_state(force=True)
+    with _STATE_LOCK:
+        if bid not in _protective_orders:
+            _protective_orders[bid] = {}
+        if order_info:
+            if isinstance(order_info, dict) and not order_info.get("set_at"):
+                order_info = dict(order_info)
+                order_info["set_at"] = time.time()
+            _protective_orders[bid][key] = order_info
+        else:
+            _protective_orders[bid].pop(key, None)
+        save_state(force=True)
 
 
 def clear_protective_order(broker_id, ticker):

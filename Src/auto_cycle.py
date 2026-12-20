@@ -652,6 +652,54 @@ def rh_equity_sell_defer_reason(
     return None
 
 
+def flatten_row_can_place_now(
+    row: dict,
+    session: Optional[dict],
+    *,
+    known_cryptos: Optional[Iterable] = None,
+    now_et=None,
+) -> tuple[bool, str]:
+    """
+    Whether a risk-flatten SELL for this row can actually be placed in the current session.
+
+    HALT flatten used to cancel every protective stop up front; on a closed session the sell
+    was then deferred and the position sat with NO broker stop (1.46.6 live, 22:54 ET).
+    Only cancel a stop when the exit can really go out. Returns (ok, reason_if_not).
+    Pure policy — no Qt, no broker I/O. Unknown session -> (True, "") so legacy behavior holds.
+    """
+    if not isinstance(session, dict) or not session:
+        return True, ""
+    cryptos = set(known_cryptos) if known_cryptos is not None else set(DEFAULT_CRYPTO_TICKERS)
+    ticker = str(row.get("ticker") or "").upper()
+    asset_type = row.get("type") or ""
+    if "crypto" in str(asset_type).lower() or ticker in cryptos:
+        return True, ""
+    label = str(session.get("label") or "").upper()
+    broker = str(row.get("broker") or "").upper().replace("*", "").replace(" ", "")
+    if "ETRADE" in broker or broker == "ET":
+        try:
+            from etrade_broker import resolve_etrade_market_session
+            if now_et is None:
+                from datetime import datetime
+                from zoneinfo import ZoneInfo
+                now_et = datetime.now(ZoneInfo("America/New_York"))
+            sess, why = resolve_etrade_market_session(label, now_et=now_et, ticker=ticker)
+            if not sess:
+                return False, str(why or f"E*TRADE equities idle in {label or '?'}")
+        except Exception:
+            return True, ""
+        return True, ""
+    if "ROBINHOOD" in broker or broker == "RH":
+        why = rh_equity_sell_defer_reason(
+            ticker, row.get("shares"), row.get("price"), asset_type, session,
+            known_cryptos=known_cryptos,
+        )
+        return (False, str(why)) if why else (True, "")
+    if not session.get("equity_tradeable", True):
+        return False, "equity markets closed"
+    return True, ""
+
+
 def format_rotate_skip_note(broker_name: str, why: str) -> str:
     return f"[{broker_name}] [ROTATE] skipped — {why}"
 
@@ -1865,6 +1913,9 @@ def overnight_scorecard(
         "risks": risks,
         "tip": tip,
         "stops_ok": ok_stops,
+        # Honest name: the count of E*TRADE equity positions. `et_naked` is the legacy key
+        # (E*TRADE has no broker-side stops by design — software TTP only) kept for old readers.
+        "et_equity_count": et_equity_count,
         "et_naked": et_equity_count,
     }
 

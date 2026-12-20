@@ -118,8 +118,9 @@ class EtradeAuthActivity : AppCompatActivity() {
     private inner class AuthClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val scheme = request.url.scheme?.lowercase().orEmpty()
-            // http(s) stays here; intent:// / etrade:// would launch the E*TRADE app.
-            return scheme != "http" && scheme != "https"
+            // https stays here (E*TRADE login must never hop to cleartext http);
+            // intent:// / etrade:// would launch the E*TRADE app, http:// is refused.
+            return scheme != "https"
         }
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {

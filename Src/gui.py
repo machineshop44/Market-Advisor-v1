@@ -7887,7 +7887,8 @@ class MarketAdvisorGUI(QMainWindow):
                             item.pop("at", None)
                             item.pop("ts", None)
                 fp = hashlib.sha1(
-                    _json.dumps(fp_payload, sort_keys=True, default=str).encode("utf-8")
+                    _json.dumps(fp_payload, sort_keys=True, default=str).encode("utf-8"),
+                    usedforsecurity=False,  # change-detection fingerprint, not a security hash
                 ).hexdigest()
             except Exception:
                 fp = ""
@@ -14569,7 +14570,9 @@ class MarketAdvisorGUI(QMainWindow):
             if self.auto_trade_enabled.get(name):
                 halted.append(name)
             self.auto_trade_enabled[name] = False
-        self._set_etrade_arm_intent(False)
+            # A deliberate HALT must survive an installer restart / reconnect: clear every
+            # broker's persisted arm intent (not just E*TRADE) so nothing silently re-arms.
+            self._set_broker_arm_intent(name, False)
         self.log_event("[HALT] Panic Halt All — all brokers disarmed, queues cleared.")
         self._note_exits_still_managed(halted)
         self._panic_halted = True
@@ -14688,7 +14691,27 @@ class MarketAdvisorGUI(QMainWindow):
                     known_cryptos=KNOWN_CRYPTOS,
                 )
             )
+        # Only cancel a protective stop when the exit can really go out this session.
+        # Cancelling first and then deferring the sell (closed session) left positions with
+        # no broker stop until the next repair pass (1.46.6 live: RH CIFR / ET NOK, 22:54 ET).
+        try:
+            session = self._sync_equity_session_state()
+        except Exception:
+            session = None
         for r in rows:
+            try:
+                can_place, why = _auto_cycle.flatten_row_can_place_now(
+                    r, session, known_cryptos=KNOWN_CRYPTOS,
+                )
+            except Exception:
+                can_place, why = True, ""
+            if not can_place:
+                notes.append(
+                    f"[RISK] Keeping protective stop [{r.get('broker')}] [{r.get('ticker')}] "
+                    f"— exit can't place now ({why})"
+                )
+                r["keep_stop"] = True
+                continue
             try:
                 self._cancel_protective_stop(r["broker"], r["ticker"], r.get("type") or "")
             except Exception as e:
@@ -14701,7 +14724,19 @@ class MarketAdvisorGUI(QMainWindow):
                                include_crypto=False):
         """Cancel working/protective where needed and market-flatten equities (+crypto if asked)."""
         if getattr(self, "_risk_flatten_prep", False):
-            self.log_event("[RISK] Flatten already preparing — skip duplicate.")
+            # Queue + merge instead of dropping: a Ctrl+Shift+F (include_crypto) pressed during a
+            # halt flatten used to vanish silently.
+            q = getattr(self, "_risk_flatten_queued", None)
+            if q is None:
+                q = {"names": [], "include_crypto": False, "reason": reason}
+                self._risk_flatten_queued = q
+            for n in broker_names or []:
+                if n not in q["names"]:
+                    q["names"].append(n)
+            q["include_crypto"] = bool(q["include_crypto"] or include_crypto)
+            if reason and reason not in str(q.get("reason") or ""):
+                q["reason"] = f"{q.get('reason')}+{reason}" if q.get("reason") else reason
+            self.log_event("[RISK] Flatten already preparing — request queued (merged).")
             return
         self._risk_flatten_prep = True
         self.set_working_state(True, f"Risk flatten ({reason})…")
@@ -14723,9 +14758,28 @@ class MarketAdvisorGUI(QMainWindow):
 
         def done(payload):
             self._risk_flatten_prep = False
-            self._on_risk_flatten_prepared(payload, reason=reason)
+            try:
+                self._on_risk_flatten_prepared(payload, reason=reason)
+            finally:
+                queued = getattr(self, "_risk_flatten_queued", None)
+                self._risk_flatten_queued = None
+                if queued:
+                    QTimer.singleShot(
+                        0,
+                        lambda qd=queued: self._risk_flatten_equities(
+                            qd["names"], reason=str(qd.get("reason") or "queued"),
+                            already_disarmed=True, include_crypto=bool(qd["include_crypto"]),
+                        ),
+                    )
 
-        self.run_thread(work, done)
+        try:
+            self.run_thread(work, done)
+        except Exception as e:
+            # Never leave the guard stuck True (it would block every later flatten).
+            self._risk_flatten_prep = False
+            self._risk_flatten_queued = None
+            self.set_working_state(False)
+            self.log_event(f"[RISK] Flatten could not start: {e}")
 
     def _on_risk_flatten_prepared(self, payload, *, reason=""):
         payload = payload or {}

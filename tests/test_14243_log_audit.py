@@ -64,7 +64,7 @@ def test_etrade_sell_skips_fractional_dust():
     a.supports_extended_hours = False
     with mock.patch.object(ETradeAdapter, "_reject_crypto", return_value=False), \
          mock.patch.object(ETradeAdapter, "_orders_allowed", return_value=(True, "")), \
-         mock.patch.object(ETradeAdapter, "_regular_session_required", return_value=(True, "")):
+         mock.patch.object(ETradeAdapter, "_resolve_order_session", return_value=("REGULAR", "")):
         st, oid = a.place_sell_order("PLUG", "stock", 2.0, 0.25, 0.1, False)
     assert st.startswith("Skipped: Dust") and oid is None
 

@@ -9,9 +9,13 @@ Serves a status dashboard + JSON API (default :8791).
 - Optional authenticated POST /api/halt for Panic Halt All.
 No buy/sell endpoints.
 """
+import hmac
 import json
+import os
 import threading
 import base64
+import secrets
+import socket
 import ssl
 import time
 from datetime import datetime
@@ -335,7 +339,18 @@ def _credentials_ok(handler) -> bool:
     try:
         decoded = base64.b64decode(header.split(" ", 1)[1]).decode("utf-8")
         user, pwd = decoded.split(":", 1)
-        return user == _auth_user and pwd == _auth_pass
+        # Evaluate both halves (no short-circuit) with constant-time compares.
+        user_ok = _safe_eq(user, _auth_user)
+        pass_ok = _safe_eq(pwd, _auth_pass)
+        return bool(user_ok & pass_ok)
+    except Exception:
+        return False
+
+
+def _safe_eq(a: str, b: str) -> bool:
+    """Constant-time string compare (utf-8 bytes; never raises)."""
+    try:
+        return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
     except Exception:
         return False
 
@@ -346,7 +361,7 @@ def _bearer_token_ok(handler) -> bool:
     header = handler.headers.get("Authorization", "")
     if not header.startswith("Bearer "):
         return False
-    return header[7:].strip() == _cursor_agent_token
+    return _safe_eq(header[7:].strip(), _cursor_agent_token)
 
 
 def _check_agent_auth(handler) -> bool:
@@ -863,7 +878,7 @@ async function refresh(){
       }
       const card = document.createElement('div');
       card.className = 'card';
-      card.innerHTML = '<div class="label">'+n+(bits.length?' · '+bits.join(' · '):'')+'</div><div class="value sm">'+
+      card.innerHTML = '<div class="label">'+esc(n)+(bits.length?' · '+esc(bits.join(' · ')):'')+'</div><div class="value sm">'+
         money(b.equity)+' · cash '+money(b.cash)+
         ' · <span class="'+pnlClass(b.day_pnl)+'">'+money(b.day_pnl)+'</span></div>';
       bHost.appendChild(card);
@@ -938,9 +953,9 @@ async function refresh(){
           const n = Math.min(mx, Number(x.count)||0);
           const pct = Math.round(100 * n / mx);
           const full = !!x.full || n >= mx;
-          const held = (x.held || []).join(', ') || '—';
+          const held = (x.held || []).map(esc).join(', ') || '—';
           return '<div class="cluster-row">' +
-            '<div class="cluster-top"><span>'+x.name+
+            '<div class="cluster-top"><span>'+esc(x.name)+
             (full ? '<span class="badge-full">FULL</span>' : '')+
             '</span><span class="cluster-meta">'+n+'/'+mx+
             (full ? '' : ' · room')+'</span></div>' +
@@ -969,9 +984,9 @@ async function refresh(){
     (d.recent_trades||[]).slice().reverse().forEach(t=>{
       const tr = document.createElement('tr');
       const st = String(t.status||'');
-      tr.innerHTML = '<td>'+(t.timestamp||'').slice(11,19)+'</td><td>'+(t.broker||'')+
-        '</td><td>'+(t.side||'')+'</td><td>'+(t.ticker||'')+
-        '</td><td class="status">'+st.slice(0,80)+(st.length>80?'…':'')+'</td>';
+      tr.innerHTML = '<td>'+esc(String(t.timestamp||'').slice(11,19))+'</td><td>'+esc(t.broker||'')+
+        '</td><td>'+esc(t.side||'')+'</td><td>'+esc(t.ticker||'')+
+        '</td><td class="status">'+esc(st.slice(0,80))+(st.length>80?'…':'')+'</td>';
       tb.appendChild(tr);
     });
     document.getElementById('log').textContent = (d.recent_log||[]).slice(-40).join('\\n');
@@ -987,7 +1002,92 @@ setInterval(refresh, 3000);
 """
 
 
+def _err_text(exc) -> str:
+    """Client-safe error text for unexpected exceptions (no paths / internals)."""
+    return f"Internal error ({type(exc).__name__})"
+
+
 class _Handler(BaseHTTPRequestHandler):
+    # Slowloris / drip-feed defense: per-recv timeout + a hard wall-clock deadline per connection.
+    timeout = 10
+    _HARD_DEADLINE_SEC = 45
+    server_version = "MarketAdvisor"
+    sys_version = ""
+    _CSP_JSON = "default-src 'none'; frame-ancestors 'none'"
+
+    def setup(self):
+        super().setup()
+        self._cc_sent = False
+        self._csp_sent = False
+        self._deadline = threading.Timer(self._HARD_DEADLINE_SEC, self._kill_connection)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _kill_connection(self):
+        for fn in (lambda: self.connection.shutdown(socket.SHUT_RDWR), lambda: self.connection.close()):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def finish(self):
+        t = getattr(self, "_deadline", None)
+        if t is not None:
+            t.cancel()
+        try:
+            super().finish()
+        except Exception:
+            pass
+
+    def send_response(self, code, message=None):
+        self._cc_sent = False
+        self._csp_sent = False
+        super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        k = str(keyword).lower()
+        if k == "cache-control":
+            self._cc_sent = True
+        elif k == "content-security-policy":
+            self._csp_sent = True
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if not getattr(self, "_cc_sent", False):
+            self.send_header("Cache-Control", "no-store")
+        if not getattr(self, "_csp_sent", False):
+            self.send_header("Content-Security-Policy", self._CSP_JSON)
+        super().end_headers()
+
+    def _cross_site_block(self):
+        """(code, message) when a state-changing POST must be refused, else None.
+
+        Browsers attach cached Basic-auth credentials to cross-site form POSTs, so a
+        malicious page could otherwise arm / halt / approve. Requiring a JSON
+        Content-Type forces a CORS preflight (which we never allow) and Origin /
+        Sec-Fetch-Site must be same-origin when a browser sends them.
+        """
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return 403, "Cross-site request blocked"
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            host = (self.headers.get("Host") or "").strip().lower()
+            try:
+                onet = urlparse(origin).netloc.strip().lower()
+            except Exception:
+                onet = ""
+            if not onet or onet != host:
+                return 403, "Cross-origin request blocked"
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return 415, "Content-Type must be application/json"
+        return None
+
     def log_message(self, fmt, *args):
         if self.path.startswith("/api") and "404" in str(args):
             return
@@ -1041,7 +1141,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json_body(self):
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError):
+            return None
         if length <= 0 or length > 65536:
             return None
         raw = self.rfile.read(length)
@@ -1078,7 +1181,7 @@ class _Handler(BaseHTTPRequestHandler):
                 import cursor_monitor as cm
                 payload = cm.build_agent_digest(get_status())
             except Exception as e:
-                payload = {"ok": False, "error": str(e)}
+                payload = {"ok": False, "error": _err_text(e)}
             body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1115,7 +1218,7 @@ class _Handler(BaseHTTPRequestHandler):
                 import desk_watchdog as dw
                 payload = dw.scan_snags(get_status())
             except Exception as e:
-                payload = {"ok": False, "error": str(e), "snags": []}
+                payload = {"ok": False, "error": _err_text(e), "snags": []}
             body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1139,7 +1242,7 @@ class _Handler(BaseHTTPRequestHandler):
                 import crash_log as cl
                 payload = cl.read_tail(max_chars=max_chars, max_lines=max_lines)
             except Exception as e:
-                payload = {"ok": False, "error": str(e), "text": ""}
+                payload = {"ok": False, "error": _err_text(e), "text": ""}
             body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1157,9 +1260,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._unauthorized(locked=_auth_is_locked(ip))
             return
         if path in ("/", "/index.html"):
-            body = HTML_PAGE.encode("utf-8")
+            nonce = secrets.token_urlsafe(16)
+            body = HTML_PAGE.replace("<script>", f'<script nonce="{nonce}">', 1).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+                "frame-ancestors 'none'"
+            ))
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1182,6 +1292,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._drain_request_body()
             self.send_response(404)
             self.end_headers()
+            return
+
+        blocked = self._cross_site_block()
+        if blocked is not None:
+            self._drain_request_body()
+            self._json_response(blocked[0], {"ok": False, "error": blocked[1]})
             return
 
         if not _controls_enabled:
@@ -1210,7 +1326,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 result = handler()
             except Exception as e:
-                self._json_response(500, {"ok": False, "error": str(e)})
+                self._json_response(500, {"ok": False, "error": _err_text(e)})
                 return
             if not isinstance(result, dict):
                 result = {"ok": bool(result)}
@@ -1226,7 +1342,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 result = handler()
             except Exception as e:
-                self._json_response(500, {"ok": False, "error": str(e)})
+                self._json_response(500, {"ok": False, "error": _err_text(e)})
                 return
             if not isinstance(result, dict):
                 result = {"ok": bool(result)}
@@ -1256,7 +1372,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 result = handler(proposal_id, action)
             except Exception as e:
-                self._json_response(500, {"ok": False, "error": str(e)})
+                self._json_response(500, {"ok": False, "error": _err_text(e)})
                 return
             if not isinstance(result, dict):
                 result = {"ok": bool(result)}
@@ -1280,7 +1396,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 result = handler(action, verifier)
             except Exception as e:
-                self._json_response(500, {"ok": False, "error": str(e)})
+                self._json_response(500, {"ok": False, "error": _err_text(e)})
                 return
             if not isinstance(result, dict):
                 result = {"ok": bool(result)}
@@ -1296,7 +1412,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 result = handler()
             except Exception as e:
-                self._json_response(500, {"ok": False, "error": str(e)})
+                self._json_response(500, {"ok": False, "error": _err_text(e)})
                 return
             if not isinstance(result, dict):
                 result = {"ok": bool(result)}
@@ -1333,7 +1449,7 @@ class _Handler(BaseHTTPRequestHandler):
                 try:
                     result = handler(broker, armed)
                 except Exception as e:
-                    result = {"ok": False, "error": str(e)}
+                    result = {"ok": False, "error": _err_text(e)}
                 if not isinstance(result, dict):
                     result = {"ok": bool(result)}
                 results[broker] = result
@@ -1367,13 +1483,89 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             result = handler(broker, armed)
         except Exception as e:
-            self._json_response(500, {"ok": False, "error": str(e)})
+            self._json_response(500, {"ok": False, "error": _err_text(e)})
             return
 
         if not isinstance(result, dict):
             result = {"ok": bool(result)}
         code = 200 if result.get("ok") else 400
         self._json_response(code, result)
+
+
+class _MonitorServer(ThreadingHTTPServer):
+    """Threaded HTTP(S) server hardened against connection-level abuse.
+
+    * TLS handshake happens in the per-connection worker thread, with a timeout.
+      (Wrapping the *listening* socket runs the handshake inside accept(), so one
+      idle TCP connection froze every other client — including remote HALT.)
+    * Global + per-IP concurrent connection caps (loopback exempt for the watchdog).
+    * Windows: exclusive bind so another local process cannot share the port.
+    """
+
+    daemon_threads = True
+    request_queue_size = 64
+    allow_reuse_address = os.name != "nt"
+    MAX_CONNS = 96
+    MAX_PER_IP = 32
+    HANDSHAKE_TIMEOUT = 10.0
+
+    def __init__(self, *args, **kwargs):
+        self.ssl_context = None
+        self._conn_lock = threading.Lock()
+        self._conn_total = 0
+        self._conn_ip = {}
+        super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+    def process_request(self, request, client_address):
+        ip = client_address[0] if client_address else "?"
+        loopback = ip in ("127.0.0.1", "::1")
+        with self._conn_lock:
+            over = (not loopback) and (
+                self._conn_total >= self.MAX_CONNS or self._conn_ip.get(ip, 0) >= self.MAX_PER_IP
+            )
+            if not over:
+                self._conn_total += 1
+                self._conn_ip[ip] = self._conn_ip.get(ip, 0) + 1
+        if over:
+            self.shutdown_request(request)
+            return
+        threading.Thread(
+            target=self._serve_one, args=(request, client_address, ip),
+            name="MA-Monitor-conn", daemon=True,
+        ).start()
+
+    def _serve_one(self, request, client_address, ip):
+        try:
+            if self.ssl_context is not None:
+                request.settimeout(self.HANDSHAKE_TIMEOUT)
+                request = self.ssl_context.wrap_socket(request, server_side=True)
+            self.finish_request(request, client_address)
+        except Exception:
+            pass
+        finally:
+            try:
+                self.shutdown_request(request)
+            except Exception:
+                pass
+            with self._conn_lock:
+                self._conn_total = max(0, self._conn_total - 1)
+                left = self._conn_ip.get(ip, 1) - 1
+                if left <= 0:
+                    self._conn_ip.pop(ip, None)
+                else:
+                    self._conn_ip[ip] = left
+
+    def handle_error(self, request, client_address):
+        # Resets / aborts from scanners are expected; don't spray tracebacks to stderr.
+        return
 
 
 def start_monitor(
@@ -1427,14 +1619,15 @@ def start_monitor(
         _status["cert_fingerprint"] = _cert_fingerprint
 
     try:
-        _server = ThreadingHTTPServer((host, int(port)), _Handler)
+        _server = _MonitorServer((host, int(port)), _Handler)
         _server.daemon_threads = True
         _server.timeout = 2.0
         if want_tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
-            _server.socket = ctx.wrap_socket(_server.socket, server_side=True)
+            # Handshake runs per connection in a worker thread (see _MonitorServer).
+            _server.ssl_context = ctx
             _tls_enabled = True
     except OSError as e:
         _server = None

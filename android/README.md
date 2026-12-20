@@ -6,7 +6,7 @@ Native multi-broker arm/disarm and live desk monitor for the desktop HTTPS compa
 
 - Android Studio (SDK 35+ / **JDK 21**). Gradle is pinned via user `~/.gradle/gradle.properties` and this project's `gradle.properties` — do not use Android Studio's bundled JBR (Java 25) as the Gradle JDK.
 - Market Advisor **1.46.4+** publishes holdings, radar, capital, exit-blocked, and advisor briefs on `GET /api/status`. Older desktops still connect; missing keys stay blank.
-- Companion app **1.42.69** (arm, halt, EOD, advisor approve/reject, reauth). The header status line shows the live desktop version.
+- Companion app **1.42.70** (arm, halt, EOD, advisor approve/reject, reauth). The header status line shows the live desktop version.
 - Strong monitor **User/Pass** on the PC
 - Bind: **Home Wi‑Fi + away**, HTTPS on
 - TLS fingerprint via **Show setup QR** on the PC (Settings → Companion…) or paste manually
