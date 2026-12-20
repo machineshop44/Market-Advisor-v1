@@ -14574,22 +14574,40 @@ class MarketAdvisorGUI(QMainWindow):
         self._note_exits_still_managed(halted)
         self._panic_halted = True
         self._update_autotrade_ui()
-        self.publish_monitor_status()
         detail = ", ".join(halted) if halted else "none were armed"
-        self.send_discord_alert(
-            f"🚨 **PANIC HALT ALL** — auto-trader disarmed ({detail}). Queues cleared.",
-            urgent=True,
-            prefix="[RISK]",
-            broker="App",
-        )
         do_flatten = bool(self.settings.get("panic_halt_flatten", True)) if flatten is None else bool(flatten)
+        # Paint the disarmed desk now. Monitor publish, Discord, and flatten
+        # holdings/stop cancels run after this click returns.
+        QTimer.singleShot(
+            0,
+            lambda h=list(halted), d=detail, flat=do_flatten: self._panic_halt_followup(h, d, flat),
+        )
+        return {"ok": True, "halted": halted}
+
+    def _panic_halt_followup(self, halted, detail, do_flatten):
+        """Finish halt work after the UI has painted the disarmed state."""
+        try:
+            self.publish_monitor_status()
+        except Exception:
+            pass
+        try:
+            self.send_discord_alert(
+                f"🚨 **PANIC HALT ALL** — auto-trader disarmed ({detail}). Queues cleared.",
+                urgent=True,
+                prefix="[RISK]",
+                broker="App",
+            )
+        except Exception:
+            pass
         if do_flatten:
             self._risk_flatten_equities(
                 list(BROKER_NAMES), reason="panic_halt", already_disarmed=True,
             )
         if hasattr(self, "home_heat_lbl"):
-            self._refresh_portfolio_heat()
-        return {"ok": True, "halted": halted}
+            try:
+                self._refresh_portfolio_heat()
+            except Exception:
+                pass
 
     def _install_hotkeys(self):
         """Ctrl+Shift+H halt (disarm only); Ctrl+Shift+F confirmed flatten-all incl. crypto."""
@@ -14628,14 +14646,25 @@ class MarketAdvisorGUI(QMainWindow):
             include_crypto=True,
         )
 
-    def _risk_flatten_equity_rows(self, broker_names, include_crypto=False):
-        """Build sell-all rows for risk flatten (crypto left on TTP unless include_crypto)."""
+    def _snapshot_paper_flatten_books(self, broker_names):
+        books = {}
+        for name in broker_names or []:
+            raw = self.sandbox_holdings.get(name) or {}
+            books[name] = {
+                t: (dict(pos) if isinstance(pos, dict) else pos)
+                for t, pos in raw.items()
+            }
+        return books
+
+    def _bg_prepare_risk_flatten(self, broker_names, include_crypto, paper_mode, paper_books, brokers):
+        """Holdings reads + protective cancels. Safe off the GUI thread."""
         rows = []
+        notes = []
         for broker_name in broker_names or []:
             holdings = []
             try:
-                if self.paper_mode:
-                    book = self.sandbox_holdings.get(broker_name) or {}
+                if paper_mode:
+                    book = (paper_books or {}).get(broker_name) or {}
                     for t, pos in book.items():
                         holdings.append({
                             "ticker": t,
@@ -14645,68 +14674,78 @@ class MarketAdvisorGUI(QMainWindow):
                             "cost": float((pos or {}).get("cost") or 0),
                         })
                 else:
-                    broker = self.brokers.get(broker_name)
+                    broker = (brokers or {}).get(broker_name)
                     if broker and getattr(broker, "is_connected", False):
                         holdings = list(broker.get_current_holdings() or [])
             except Exception as e:
-                self.log_event(f"[RISK] Flatten holdings read failed [{broker_name}]: {e}")
+                notes.append(f"[RISK] Flatten holdings read failed [{broker_name}]: {e}")
                 holdings = []
-            for h in holdings:
-                if not isinstance(h, dict):
-                    continue
-                ticker = str(h.get("ticker") or "").replace("-USD", "").upper()
-                if not ticker:
-                    continue
-                asset_type = str(h.get("type") or "")
-                is_crypto = "crypto" in asset_type.lower() or ticker in KNOWN_CRYPTOS
-                if is_crypto and not include_crypto:
-                    continue
-                try:
-                    shares = float(h.get("shares") or 0)
-                except (TypeError, ValueError):
-                    shares = 0.0
-                if shares <= 0:
-                    continue
-                try:
-                    price = float(h.get("price") or h.get("last") or 0)
-                except (TypeError, ValueError):
-                    price = 0.0
-                rows.append({
-                    "broker": broker_name,
-                    "ticker": ticker,
-                    "shares": shares,
-                    "price": price,
-                    "avg_cost": float(h.get("cost") or h.get("avg_cost") or 0),
-                    "type": asset_type or ("crypto" if is_crypto else "stock"),
-                    "sell_all": True,
-                    "action": "RISK FLATTEN",
-                    "reason": "RISK FLATTEN",
-                    "urgent": True,
-                })
-        return rows
+            rows.extend(
+                _auto_cycle.build_risk_flatten_rows(
+                    broker_name,
+                    holdings,
+                    include_crypto=include_crypto,
+                    known_cryptos=KNOWN_CRYPTOS,
+                )
+            )
+        for r in rows:
+            try:
+                self._cancel_protective_stop(r["broker"], r["ticker"], r.get("type") or "")
+            except Exception as e:
+                notes.append(
+                    f"[RISK] Cancel protective [{r.get('broker')}] [{r.get('ticker')}]: {e}"
+                )
+        return {"rows": rows, "notes": notes, "include_crypto": bool(include_crypto)}
 
     def _risk_flatten_equities(self, broker_names, *, reason="", already_disarmed=False,
                                include_crypto=False):
         """Cancel working/protective where needed and market-flatten equities (+crypto if asked)."""
-        rows = self._risk_flatten_equity_rows(broker_names, include_crypto=include_crypto)
+        if getattr(self, "_risk_flatten_prep", False):
+            self.log_event("[RISK] Flatten already preparing — skip duplicate.")
+            return
+        self._risk_flatten_prep = True
+        self.set_working_state(True, f"Risk flatten ({reason})…")
+        names = list(broker_names or [])
+        paper_books = self._snapshot_paper_flatten_books(names) if self.paper_mode else None
+        brokers = {name: self.brokers.get(name) for name in names}
+
+        def work():
+            try:
+                return self._bg_prepare_risk_flatten(
+                    names, include_crypto, bool(self.paper_mode), paper_books, brokers,
+                )
+            except Exception as e:
+                return {
+                    "rows": [],
+                    "notes": [f"[RISK] Flatten prepare failed: {e}"],
+                    "include_crypto": bool(include_crypto),
+                }
+
+        def done(payload):
+            self._risk_flatten_prep = False
+            self._on_risk_flatten_prepared(payload, reason=reason)
+
+        self.run_thread(work, done)
+
+    def _on_risk_flatten_prepared(self, payload, *, reason=""):
+        payload = payload or {}
+        for note in payload.get("notes") or []:
+            self.log_event(note)
+        rows = list(payload.get("rows") or [])
+        include_crypto = bool(payload.get("include_crypto"))
         what = "position" if include_crypto else "equity position"
         if not rows:
             self.log_event(f"[RISK] Flatten ({reason or 'risk'}): no {what}s to exit.")
+            self.set_working_state(False)
             return
         names = ", ".join(sorted({r["broker"] for r in rows}))
         self.log_event(
             f"[RISK] Flattening {len(rows)} {what}(s) on {names} "
             f"({reason or 'risk'})…"
         )
-        for r in rows:
-            try:
-                self._cancel_protective_stop(r["broker"], r["ticker"], r.get("type") or "")
-            except Exception:
-                pass
-        self.set_working_state(True, f"Risk flatten ({reason})…")
         self.run_thread(
             self._bg_execute_sell_batch,
-            lambda payload: self._on_risk_flatten_done(payload, reason=reason),
+            lambda batch: self._on_risk_flatten_done(batch, reason=reason),
             rows,
         )
 

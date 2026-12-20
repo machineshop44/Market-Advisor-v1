@@ -14,12 +14,11 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.5"
+__version__ = "1.46.6"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "E*TRADE session map: EXTENDED + EXTO overnight ETF list; "
-    "Robinhood 24h and Coinbase 24/7 unchanged."
+    "HALT disarms on the click; flatten holdings and stop cancels leave the UI thread."
 )
 
 

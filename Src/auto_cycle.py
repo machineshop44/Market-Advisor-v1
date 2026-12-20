@@ -2626,3 +2626,52 @@ def format_capital_planner_label(snap: dict, *, money_fn=None) -> str:
     elif skip:
         parts.append(skip[:40])
     return " · ".join(parts)
+
+
+def build_risk_flatten_rows(
+    broker_name,
+    holdings,
+    *,
+    include_crypto=False,
+    known_cryptos=None,
+) -> list:
+    """Sell-all rows for a risk flatten. Crypto stays off unless include_crypto."""
+    known = known_cryptos or ()
+    rows = []
+    for h in holdings or []:
+        if not isinstance(h, dict):
+            continue
+        ticker = str(h.get("ticker") or "").replace("-USD", "").upper()
+        if not ticker:
+            continue
+        asset_type = str(h.get("type") or "")
+        is_crypto = "crypto" in asset_type.lower() or ticker in known
+        if is_crypto and not include_crypto:
+            continue
+        try:
+            shares = float(h.get("shares") or 0)
+        except (TypeError, ValueError):
+            shares = 0.0
+        if shares <= 0:
+            continue
+        try:
+            price = float(h.get("price") or h.get("last") or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        try:
+            avg_cost = float(h.get("cost") or h.get("avg_cost") or 0)
+        except (TypeError, ValueError):
+            avg_cost = 0.0
+        rows.append({
+            "broker": broker_name,
+            "ticker": ticker,
+            "shares": shares,
+            "price": price,
+            "avg_cost": avg_cost,
+            "type": asset_type or ("crypto" if is_crypto else "stock"),
+            "sell_all": True,
+            "action": "RISK FLATTEN",
+            "reason": "RISK FLATTEN",
+            "urgent": True,
+        })
+    return rows
