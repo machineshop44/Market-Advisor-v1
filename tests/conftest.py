@@ -10,6 +10,22 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_crypto_gates: run the wall-clock/network crypto entry gates for real",
     )
+    config.addinivalue_line(
+        "markers", "real_daily_regime: run the Yahoo-backed daily regime snapshot for real",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _neutral_daily_regime(request, monkeypatch):
+    """1.46.8 daily-regime rails fetch Yahoo (and BTC really is below its 200d right now).
+    No data → fail-open, so unrelated tests stay offline and deterministic."""
+    if request.node.get_closest_marker("real_daily_regime"):
+        yield
+        return
+    import regime_daily
+
+    monkeypatch.setattr(regime_daily, "trend_snapshot", lambda symbol, **k: None)
+    yield
 
 
 @pytest.fixture(autouse=True)

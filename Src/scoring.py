@@ -906,6 +906,15 @@ def entry_regime_ok(
     clean = _normalize_regime_ticker(ticker)
     spot_crypto = bool(is_crypto) or (clean in CRYPTO_TICKERS)
     use_btc = uses_btc_regime(clean or ticker, is_crypto=spot_crypto)
+    if not spot_crypto and not use_btc:
+        # Optional SPY-above-200d insurance (default OFF — drawdown cut, not a return edge).
+        try:
+            import regime_daily as _rd
+            eok, ewhy = _rd.equity_daily_trend_ok(settings)
+        except Exception:
+            eok, ewhy = True, ""
+        if not eok:
+            return False, ewhy
     if spot_crypto:
         tok, tw = crypto_turbulence_ok()
         if not tok:
@@ -1132,6 +1141,14 @@ def new_entry_clears_fees_ok(
             need *= mult
             tag = f" weekend ×{mult:g}"
     if is_crypto:
+        # 1.46.8: slow regime first — below BTC's 200d every fast crypto rule lost after fees.
+        try:
+            import regime_daily as _rd
+            ok, why = _rd.crypto_daily_trend_ok(settings)
+        except Exception:
+            ok, why = True, ""
+        if not ok:
+            return False, why
         ok, why = crypto_overnight_entry_ok(settings)
         if not ok:
             return False, why

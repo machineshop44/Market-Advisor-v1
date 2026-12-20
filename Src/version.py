@@ -14,12 +14,12 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.7"
+__version__ = "1.46.8"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
-    "Pen-test hardening: companion server CSRF, XSS, TLS-stall and slowloris fixes; "
-    "HALT keeps stops when the session is closed and clears arm intent."
+    "All-day trader: BTC 200d crypto bear gate, vol-sized crypto tickets, paper dip watch, "
+    "optional SPY 200d gate, tighter stock spread cap, maker-fill counters."
 )
 
 

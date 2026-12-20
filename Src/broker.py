@@ -2687,6 +2687,27 @@ class CoinbaseAdapter(BaseBroker):
         except Exception:
             return 0.0, 0.0
 
+    def _maker_count(self, key):
+        st = getattr(self, "maker_stats", None)
+        if not isinstance(st, dict):
+            st = {"attempts": 0, "filled": 0, "partial": 0, "unfilled": 0}
+            self.maker_stats = st
+        st[key] = int(st.get(key, 0)) + 1
+
+    def maker_fill_stats(self):
+        """Live maker-entry fill rate. Research: a maker entry needs a high fill rate (and
+        adverse selection erodes the fee saving), so measure it before trusting 1.0% RT."""
+        st = dict(getattr(self, "maker_stats", None) or {})
+        a = int(st.get("attempts", 0))
+        got = int(st.get("filled", 0)) + int(st.get("partial", 0))
+        return {
+            "attempts": a,
+            "filled": int(st.get("filled", 0)),
+            "partial": int(st.get("partial", 0)),
+            "unfilled": int(st.get("unfilled", 0)),
+            "fill_rate": (got / a) if a else None,
+        }
+
     def _maker_buy(self, clean, trade_dollars):
         """
         Post-only limit at the best bid (maker fee tier). Waits maker_timeout_sec, then cancels.
@@ -2730,13 +2751,16 @@ class CoinbaseAdapter(BaseBroker):
         oid = self._extract_order_id(data)
         if not oid:
             return None
+        self._maker_count("attempts")
         filled, state = self.confirm_order(oid, is_crypto=True, timeout_sec=timeout)
         if filled:
+            self._maker_count("filled")
             _, value = self._order_filled_value(oid)
             spent = value if value > 0 else float(base_qty * limit_dec)
             return f"Coinbase Buy Filled (maker @ {format(limit_dec, 'f')} {spent:.2f})", spent, oid
         cancel_ok, cancel_st = self.cancel_order(oid, is_crypto=True)
         _, value = self._order_filled_value(oid)
+        self._maker_count("partial" if value > 0 else "unfilled")
         if value > 0:
             # Partial maker fill before cancel — position is real, report what filled.
             return f"Coinbase Buy Filled (maker partial {value:.2f} of {trade_dollars:.2f})", value, oid

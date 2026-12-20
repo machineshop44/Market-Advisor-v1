@@ -858,7 +858,11 @@ def _proposal_prompt(
         else "Live browsing is OFF for this call — use only the provided pack. "
     )
     return (
-        "You are Desk Advisor for a beginner retail day-trader (auto-pilot). "
+        "You are Desk Advisor for a beginner retail all-day trader (auto-pilot): the desk "
+        "trades around the clock across regular, extended and overnight sessions plus 24/7 "
+        "crypto, and holds positions through the night rather than flattening daily. Costs "
+        "decide most outcomes — prefer skip/wait unless the edge clearly beats round-trip "
+        "fees, and treat overnight-session entries and bear-regime crypto as high-cost. "
         + research_line
         + "Judge the trade using proposal + book + app_research_pack"
         + (" + your live search" if live_research else "")

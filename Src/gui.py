@@ -286,6 +286,15 @@ def load_settings():
         "news_catalyst_tape_confirm": True,
         "washout_reclaim_enabled": False,
         "washout_reclaim_4h_pct": 1.0,
+        # 1.46.8 daily-regime rails (tools/crypto_strategy_study.py, stock_strategy_study.py)
+        "crypto_daily_trend_gate": True,    # no NEW spot crypto while BTC < 200d average
+        "crypto_vol_target_enabled": True,  # trim crypto tickets when BTC 30d vol > 40%
+        "crypto_vol_target_pct": 40.0,
+        "crypto_vol_size_floor": 0.5,
+        "crypto_dip_watch": True,           # PAPER-track -12%/24h flushes; never trades
+        "crypto_dip_drop_pct": 12.0,
+        "crypto_dip_hold_days": 3,
+        "equity_daily_trend_gate": False,   # optional SPY < 200d insurance for new equity buys
         "income_holds_enabled": True,
         "income_hold_symbols": "PSX,SCHD,VYM,DGRO,VIG,VGT,XLK,QQQ,SMH",
         "advisor_working_repropose_sec": 1800,
@@ -331,7 +340,7 @@ def load_settings():
         "profit_lock_activate_pct": 1.5,
         "profit_lock_giveback_pct": 40.0,
         "liquidity_gate_enabled": True,
-        "max_entry_spread_pct_stock": 0.60,
+        "max_entry_spread_pct_stock": 0.35,
         "max_entry_spread_pct_crypto": 1.00,
         "min_entry_dollar_volume_stock": 5000000.0,
         "coinbase_maker_entries": False,
@@ -433,6 +442,14 @@ def load_settings():
         except Exception:
             pass
             
+    # 1.46.8: measured retail round trip is ~23 bps (E*TRADE) / ~31 bps (Robinhood); the old
+    # 0.60% shipped default let a name cost ~30 bps in half-spread alone. Move only the
+    # untouched old default — a value Andrew chose himself is left alone.
+    try:
+        if abs(float(defaults.get("max_entry_spread_pct_stock", 0.35)) - 0.60) < 1e-9:
+            defaults["max_entry_spread_pct_stock"] = 0.35
+    except (TypeError, ValueError):
+        pass
     if defaults.get("interval_crypto", 30) < 30: defaults["interval_crypto"] = 30
     if defaults.get("interval_penny", 60) < 60: defaults["interval_penny"] = 60
     if defaults.get("interval_core", 300) < 120: defaults["interval_core"] = 300
@@ -11360,6 +11377,52 @@ class MarketAdvisorGUI(QMainWindow):
             "sized, and midnight–6 blocked. Never blends into Intraday. Paper/shadow first."
         )
         desk_outer.addWidget(self.washout_reclaim_chk)
+        # 1.46.8 daily-regime rails (slow, cost-proof; see tools/*_strategy_study.py)
+        self.crypto_trend_gate_chk = QCheckBox(
+            "Crypto bear-regime gate — no new crypto while BTC is below its 200-day average"
+        )
+        self.crypto_trend_gate_chk.setChecked(
+            bool(self.settings.get("crypto_daily_trend_gate", True))
+        )
+        self.crypto_trend_gate_chk.setToolTip(
+            "Below BTC's 200d average every fast crypto rule we tested lost money after "
+            "Coinbase fees (1.8% round trip). Blocks NEW buys only; exits and holds unchanged."
+        )
+        desk_outer.addWidget(self.crypto_trend_gate_chk)
+        self.crypto_vol_target_chk = QCheckBox(
+            "Crypto volatility sizing — trim tickets when BTC 30-day vol is above 40%"
+        )
+        self.crypto_vol_target_chk.setChecked(
+            bool(self.settings.get("crypto_vol_target_enabled", True))
+        )
+        self.crypto_vol_target_chk.setToolTip(
+            "Ticket × (40% ÷ BTC realized vol), never below half size and never below the "
+            "broker minimum."
+        )
+        desk_outer.addWidget(self.crypto_vol_target_chk)
+        self.crypto_dip_watch_chk = QCheckBox(
+            "Dip watch (paper only) — track coins down 12%+ in 24h; never places orders"
+        )
+        self.crypto_dip_watch_chk.setChecked(
+            bool(self.settings.get("crypto_dip_watch", True))
+        )
+        self.crypto_dip_watch_chk.setToolTip(
+            "Backtest: +1.1% net per trade over all years but negative in 2018 and 2022. "
+            "Logged live as [DIP-WATCH] so we can see real out-of-sample results before "
+            "any money is risked (needs 30 settled for a verdict)."
+        )
+        desk_outer.addWidget(self.crypto_dip_watch_chk)
+        self.equity_trend_gate_chk = QCheckBox(
+            "Equity bear-regime gate — no new stock buys while SPY is below its 200-day (off by default)"
+        )
+        self.equity_trend_gate_chk.setChecked(
+            bool(self.settings.get("equity_daily_trend_gate", False))
+        )
+        self.equity_trend_gate_chk.setToolTip(
+            "Crash insurance: since 2010 SPY max drawdown -22% vs -34%, but about 5 points a "
+            "year less return. Off unless you want the insurance."
+        )
+        desk_outer.addWidget(self.equity_trend_gate_chk)
         desk_group.setLayout(desk_outer)
         layout.addWidget(desk_group)
         self._refresh_desk_mode_settings_tip()
@@ -12615,7 +12678,7 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.liquidity_chk.setChecked(bool(self.settings.get("liquidity_gate_enabled", True)))
         self.liquidity_chk.setToolTip(
-            "At order time: skip stocks with spread > max_entry_spread_pct_stock (0.60%), "
+            "At order time: skip stocks with spread > max_entry_spread_pct_stock (0.35%), "
             "under $1, or under min_entry_dollar_volume_stock ($5M/day avg); skip crypto with "
             "spread > max_entry_spread_pct_crypto (1.00%). Missing quote data never blocks in "
             "REGULAR. Robinhood EXTENDED/OVERNIGHT buys require a fresh broker reference "
@@ -22034,6 +22097,23 @@ class MarketAdvisorGUI(QMainWindow):
                             )
                     except Exception:
                         pass
+                    # 1.46.8 vol targeting: trim tickets when BTC is wild, never below the
+                    # broker minimum (a trimmed ticket that dips under the floor would just skip).
+                    try:
+                        import regime_daily as _rd
+                        vmult, vwhy = _rd.crypto_vol_size_mult(self.settings)
+                        if vmult < 1.0 - 1e-9:
+                            from scoring import broker_min_notional as _bmn
+                            floor_n = float(_bmn(broker_id, is_crypto=True) or 0.0)
+                            before = float(row_dollars)
+                            trimmed = round(before * float(vmult), 2)
+                            row_dollars = max(trimmed, min(before, floor_n))
+                            if row_dollars < before - 1e-9:
+                                notes.append(
+                                    f"[{broker_name}] Vol size [{ticker}]: {vwhy} → ${row_dollars:.2f}"
+                                )
+                    except Exception:
+                        pass
                 # Fractional risk policy (RH equity): prefer whole shares for broker stops.
                 # news_catalyst mega lane explicitly allows RH fractional (stops N/A / TTP).
                 news_cat = bool(
@@ -23522,6 +23602,14 @@ class MarketAdvisorGUI(QMainWindow):
             shadow_filled = int(_sb.fill_due(max_fill=8) or 0)
         except Exception:
             shadow_filled = 0
+        # 1.46.8: paper-track capitulation dips (no orders; throttled to 30 min inside).
+        try:
+            import regime_daily as _rd
+            dip_notes = _rd.dip_watch_tick(self.settings)
+            if dip_notes:
+                self._dip_notes_pending = list(getattr(self, "_dip_notes_pending", []) or []) + dip_notes
+        except Exception:
+            pass
         assets = []
         for a in self.get_broker_holdings(broker_name) or []:
             if not isinstance(a, dict) or not a.get("ticker"):
@@ -23631,6 +23719,14 @@ class MarketAdvisorGUI(QMainWindow):
                         f"[SHADOW] Filled {n} decision outcome(s) (1h/4h forward)",
                         cooldown_sec=1800,
                     )
+            except Exception:
+                pass
+            try:
+                pend = list(getattr(self, "_dip_notes_pending", []) or [])
+                if pend:
+                    self._dip_notes_pending = []
+                    for line in pend[:6]:
+                        self.log_event(line)
             except Exception:
                 pass
         else:
@@ -25503,6 +25599,14 @@ class MarketAdvisorGUI(QMainWindow):
             self.settings["washout_reclaim_enabled"] = bool(
                 self.washout_reclaim_chk.isChecked()
             )
+        for _attr, _key in (
+            ("crypto_trend_gate_chk", "crypto_daily_trend_gate"),
+            ("crypto_vol_target_chk", "crypto_vol_target_enabled"),
+            ("crypto_dip_watch_chk", "crypto_dip_watch"),
+            ("equity_trend_gate_chk", "equity_daily_trend_gate"),
+        ):
+            if hasattr(self, _attr):
+                self.settings[_key] = bool(getattr(self, _attr).isChecked())
         if hasattr(self, "et_hold_winners_chk"):
             self.settings["et_eod_flatten_mode"] = (
                 "smart" if self.et_hold_winners_chk.isChecked() else "all"
