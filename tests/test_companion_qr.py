@@ -94,10 +94,10 @@ def test_list_lan_ips_shape():
 def test_companion_base_url_prefers_public_when_bound_all():
     url = cq.companion_base_url(
         "0.0.0.0", 8791, True,
-        public_host="67.84.101.14",
+        public_host="203.0.113.10",
         prefer_public=True,
     )
-    assert url == "https://67.84.101.14:8791/"
+    assert url == "https://203.0.113.10:8791/"
 
 
 def test_companion_base_url_lan_ip_override():
@@ -109,15 +109,15 @@ def test_companion_base_url_lan_override_wins_when_selected():
     url = cq.companion_base_url(
         "0.0.0.0", 8791, True,
         lan_ip="192.168.1.20",
-        public_host="67.84.101.14",
+        public_host="203.0.113.10",
         prefer_public=False,
     )
     assert url == "https://192.168.1.20:8791/"
 
 
 def test_normalize_reachable_host():
-    assert cq.normalize_reachable_host("https://67.84.101.14:8791/") == "67.84.101.14"
-    assert cq.normalize_reachable_host("67.84.101.14") == "67.84.101.14"
+    assert cq.normalize_reachable_host("https://203.0.113.10:8791/") == "203.0.113.10"
+    assert cq.normalize_reachable_host("203.0.113.10") == "203.0.113.10"
     assert cq.normalize_reachable_host("127.0.0.1") == ""
 
 

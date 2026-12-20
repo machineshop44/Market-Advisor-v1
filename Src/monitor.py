@@ -10,6 +10,7 @@ Serves a status dashboard + JSON API (default :8791).
 No buy/sell endpoints.
 """
 import hmac
+import ipaddress
 import json
 import os
 import threading
@@ -63,6 +64,8 @@ _status = {
 _auth_user = ""
 _auth_pass = ""
 _auth_required = False
+_allowed_nets: list = []  # empty = no source restriction (legacy); loopback is always allowed
+_weak_password = False
 _cursor_agent_enabled = False
 _cursor_agent_token = ""
 _controls_enabled = False
@@ -184,6 +187,88 @@ def _client_ip(handler) -> str:
         return handler.client_address[0] if handler.client_address else "unknown"
     except Exception:
         return "unknown"
+
+
+# --------------------------------------------------------------- source allowlist / password
+_LAN_NETS = (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "100.64.0.0/10",  # CGNAT / Tailscale-style VPN
+    "fc00::/7", "fe80::/10",
+)
+
+_COMMON_WEAK = {
+    "password", "password1", "password123", "passw0rd", "qwerty123", "letmein123",
+    "123456789012", "admin1234567", "changeme1234", "marketadvisor", "iloveyou1234",
+}
+
+
+def parse_allowlist(value) -> list:
+    """Parse 'lan, 100.64.0.0/10, 203.0.113.7' (or a list) into ip_network objects.
+
+    'lan' expands to the private/link-local/VPN ranges. Invalid tokens are ignored (never
+    raise: a typo must not take the monitor down). Empty result means 'no restriction'.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        tokens = [str(v) for v in value]
+    else:
+        tokens = str(value).replace(";", ",").replace("\n", ",").replace(" ", ",").split(",")
+    nets = []
+    for tok in tokens:
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok.lower() == "lan":
+            for n in _LAN_NETS:
+                nets.append(ipaddress.ip_network(n))
+            continue
+        try:
+            nets.append(ipaddress.ip_network(tok, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _to_addr(ip: str):
+    addr = ipaddress.ip_address(str(ip).split("%", 1)[0])
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return mapped or addr
+
+
+def ip_allowed(ip: str, nets=None) -> bool:
+    """Loopback always passes; otherwise the address must sit inside an allowed network."""
+    nets = _allowed_nets if nets is None else nets
+    try:
+        addr = _to_addr(ip)
+    except Exception:
+        return not nets  # unparseable peer: only OK when no allowlist is configured
+    if addr.is_loopback:
+        return True
+    if not nets:
+        return True
+    return any(addr in n for n in nets if n.version == addr.version)
+
+
+def is_lan_client(ip: str) -> bool:
+    """True when the peer is not a globally routable address (LAN / VPN / loopback)."""
+    try:
+        return not _to_addr(ip).is_global
+    except Exception:
+        return False
+
+
+def password_problem(password: str) -> str:
+    """'' when acceptable, else a short reason. Used when a password is SET, not on login,
+    so already-configured installs keep working."""
+    pw = password or ""
+    if len(pw) < 12:
+        return "Use at least 12 characters (a long random password; the monitor can be reachable from the internet)."
+    if len(set(pw)) < 5:
+        return "Too repetitive — use a long random password."
+    if pw.lower() in _COMMON_WEAK or pw.lower().strip("0123456789") in _COMMON_WEAK:
+        return "That password is on common-password lists."
+    return ""
 
 
 def _auth_is_locked(ip: str) -> bool:
@@ -565,6 +650,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="grid autos" id="auto_cards" style="margin-top:10px"></div>
 
   <div class="banner" id="banner">Waiting for app…</div>
+  <div class="banner" id="net_warn" style="display:none;border-color:#FFB300;color:#FFB300"></div>
   <div class="banner" id="exit_blocked" style="display:none;border-color:#FF5252;color:#FF5252"></div>
   <div class="banner" id="signal_alert" style="display:none"></div>
   <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -729,6 +815,11 @@ async function refresh(){
     bits.push(d.controls_enabled ? 'companion controls on' : 'read-only');
     document.getElementById('modehint').textContent = bits.join(' · ');
     document.getElementById('banner').textContent = d.banner || '—';
+    const nw = document.getElementById('net_warn');
+    if(nw){
+      nw.textContent = d.net_warning || '';
+      nw.style.display = d.net_warning ? 'block' : 'none';
+    }
     const xb = document.getElementById('exit_blocked');
     if(xb){
       const rows = d.exit_blocked || [];
@@ -1275,7 +1366,17 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path.startswith("/api/status"):
-            body = json.dumps(get_status()).encode("utf-8")
+            st = dict(get_status())
+            warns = []
+            if not is_lan_client(ip):
+                warns.append(
+                    "You are connected over the public internet. Prefer a VPN (e.g. Tailscale/"
+                    "WireGuard) and set monitor_allowed_cidrs instead of router port-forwarding."
+                )
+            if _weak_password:
+                warns.append("Monitor password is weak — set a 12+ character random password.")
+            st["net_warning"] = " ".join(warns)
+            body = json.dumps(st).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -1527,6 +1628,10 @@ class _MonitorServer(ThreadingHTTPServer):
     def process_request(self, request, client_address):
         ip = client_address[0] if client_address else "?"
         loopback = ip in ("127.0.0.1", "::1")
+        # Source allowlist: refuse BEFORE any TLS handshake work or thread is spent.
+        if not loopback and _allowed_nets and not ip_allowed(ip):
+            self.shutdown_request(request)
+            return
         with self._conn_lock:
             over = (not loopback) and (
                 self._conn_total >= self.MAX_CONNS or self._conn_ip.get(ip, 0) >= self.MAX_PER_IP
@@ -1577,9 +1682,17 @@ def start_monitor(
     use_tls=False,
     cursor_agent_enabled=False,
     cursor_agent_token="",
+    allowed_cidrs="",
 ):
-    """Start the monitor HTTP(S) server in a daemon thread. Returns (ok, message)."""
+    """Start the monitor HTTP(S) server in a daemon thread. Returns (ok, message).
+
+    allowed_cidrs: optional source allowlist ('lan', CIDRs, or a list). Empty = unrestricted
+    (the existing port-forwarded phone setup keeps working); set it to lock the monitor to
+    LAN + a VPN range.
+    """
     global _server, _thread, _auth_user, _auth_pass, _controls_enabled
+    global _allowed_nets, _weak_password
+    _allowed_nets = parse_allowlist(allowed_cidrs)
     configure_cursor_agent(cursor_agent_enabled, cursor_agent_token)
     global _auth_required, _tls_enabled, _cert_fingerprint
     # Stale bind: socket still set but serve thread died — clean up so restart works.
@@ -1595,6 +1708,8 @@ def start_monitor(
     remote_bind = host not in ("127.0.0.1", "localhost", "::1")
     _auth_user = (username or "").strip()
     _auth_pass = password or ""
+    # Existing logins keep working; the monitor page just warns when the secret is weak.
+    _weak_password = bool(_auth_user) and bool(password_problem(_auth_pass))
     _auth_required = bool(remote_bind) or bool(use_tls)
     if _auth_required and not _auth_user:
         return False, "Remote / HTTPS monitor requires User + Pass (refused to start open)"

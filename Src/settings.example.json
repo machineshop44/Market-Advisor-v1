@@ -10,6 +10,7 @@
     "monitor_port": 8791,
     "monitor_user": "",
     "monitor_pass": "",
+    "monitor_allowed_cidrs": "",
     "monitor_controls_enabled": false,
     "monitor_https": true,
     "monitor_public_host": "",

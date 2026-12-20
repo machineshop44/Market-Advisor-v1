@@ -53,6 +53,22 @@ def monitor_base_url(settings: dict | None) -> str:
     return f"{scheme}://{host}:{port}"
 
 
+def is_loopback_url(url: str) -> bool:
+    """True only for http(s)://127.x / localhost / ::1 (never a DNS name that merely resolves there)."""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _ssl_context(verify: bool):
     if verify:
         return None
@@ -73,6 +89,16 @@ def fetch_json(
     verify_tls: bool = False,
 ) -> dict:
     full = url.rstrip("/") + path
+    # Unverified TLS is only acceptable for loopback self-probes (credentials would
+    # otherwise be handed to anyone who can MITM the link).
+    if not verify_tls and not is_loopback_url(url):
+        if str(os.environ.get("MARKET_ADVISOR_ALLOW_INSECURE_REMOTE") or "").lower() not in (
+            "1", "true", "yes",
+        ):
+            raise ValueError(
+                "refusing unverified TLS to a non-loopback host; set MARKET_ADVISOR_VERIFY_TLS=1 "
+                "(or MARKET_ADVISOR_ALLOW_INSECURE_REMOTE=1 to accept the risk)"
+            )
     req = urllib.request.Request(full, method="GET")
     req.add_header("Accept", "application/json")
     if token:

@@ -226,6 +226,9 @@ def load_settings():
         "monitor_port": 8791,
         "monitor_user": "",
         "monitor_pass": "",
+        # 1.46.10: optional source allowlist — "" = unrestricted (legacy / port-forward keeps
+        # working); "lan" or "lan, 100.64.0.0/10, 203.0.113.0/24" locks the monitor down.
+        "monitor_allowed_cidrs": "",
         "monitor_controls_enabled": False,
         "monitor_https": True,
         "monitor_public_host": "",  # public IP or DDNS for away companion QR
@@ -5551,6 +5554,29 @@ class MarketAdvisorGUI(QMainWindow):
                 self._launch_checkin_was_empty = False
                 self._send_discord_launch_checkin(force=True)
 
+    def _vetted_monitor_pass(self) -> str:
+        """Password text to persist. A CHANGED password must pass monitor.password_problem;
+        an unchanged (already configured) one is kept as-is so existing logins keep working."""
+        new = self.monitor_pass_input.text()
+        try:
+            import credentials as _cred
+            old = _cred.resolve_monitor_pass(self.settings) or ""
+        except Exception:
+            old = self.settings.get("monitor_pass", "") or ""
+        if new and new != old:
+            why = monitor.password_problem(new)
+            if why:
+                try:
+                    QMessageBox.warning(
+                        self, "Web Monitor password",
+                        f"Password not changed. {why}",
+                    )
+                except Exception:
+                    pass
+                self.monitor_pass_input.setText(old)
+                return old
+        return new
+
     def _start_web_monitor(self):
         """Start or restart the status server from settings (localhost or LAN/HTTPS).
 
@@ -5586,6 +5612,7 @@ class MarketAdvisorGUI(QMainWindow):
             "use_tls": use_tls,
             "cursor_agent_enabled": bool(self.settings.get("cursor_monitor_enabled", False)),
             "cursor_agent_token": str(self.settings.get("cursor_monitor_token") or "").strip(),
+            "allowed_cidrs": str(self.settings.get("monitor_allowed_cidrs") or "").strip(),
         }
 
         def _bg():
@@ -13093,7 +13120,7 @@ class MarketAdvisorGUI(QMainWindow):
             str(self.settings.get("monitor_public_host") or "")
         )
         self.monitor_public_host_input.setPlaceholderText(
-            "public IP or DDNS (setup QR default) — e.g. 67.84.101.14"
+            "public IP or DDNS (setup QR default) — e.g. 203.0.113.10"
         )
         self.monitor_public_host_input.setToolTip(
             "Used in the companion setup QR so the phone works at work / cellular. "
@@ -13268,11 +13295,12 @@ class MarketAdvisorGUI(QMainWindow):
             self.monitor_bind_combo.currentData() or "127.0.0.1"
         )
         self.settings["monitor_user"] = self.monitor_user_input.text().strip()
+        _vetted_pw = self._vetted_monitor_pass()
         try:
             import credentials as cred_mod
-            cred_mod.persist_monitor_pass(self.monitor_pass_input.text(), self.settings)
+            cred_mod.persist_monitor_pass(_vetted_pw, self.settings)
         except Exception:
-            self.settings["monitor_pass"] = self.monitor_pass_input.text()
+            self.settings["monitor_pass"] = _vetted_pw
         self.settings["monitor_https"] = bool(self.monitor_https_chk.isChecked())
         if hasattr(self, "monitor_public_host_input"):
             self.settings["monitor_public_host"] = companion_qr.normalize_reachable_host(
@@ -14785,6 +14813,7 @@ class MarketAdvisorGUI(QMainWindow):
                 continue
             try:
                 self._cancel_protective_stop(r["broker"], r["ticker"], r.get("type") or "")
+                r["stop_cancelled"] = True  # batch re-attaches if the sell is then deferred
             except Exception as e:
                 notes.append(
                     f"[RISK] Cancel protective [{r.get('broker')}] [{r.get('ticker')}]: {e}"
@@ -22924,6 +22953,21 @@ class MarketAdvisorGUI(QMainWindow):
                     str(item.get("action") or item.get("reason") or "")
                 ):
                     deferred.append(str(ticker).upper())
+                    # A flatten cancelled this row's broker stop up front; the sell is being
+                    # skipped (backoff), so put the stop back rather than leave it naked.
+                    if item.get("stop_cancelled"):
+                        try:
+                            if float(shares or 0) > 1e-6 and float(price or 0) > 0:
+                                self._attach_protective_stop(
+                                    row_broker, ticker, asset_type, float(price),
+                                    float(shares) * float(price),
+                                )
+                                notes.append(
+                                    f"[RISK] Re-attached protective stop [{row_broker}] "
+                                    f"[{ticker}] — flatten sell deferred"
+                                )
+                        except Exception:
+                            pass
                     continue
 
                 # Working sell already owns the shares — do not place another (RKT overnight).
@@ -25460,11 +25504,12 @@ class MarketAdvisorGUI(QMainWindow):
         else:
             self.settings["monitor_host"] = self.settings.get("monitor_host", "127.0.0.1") or "127.0.0.1"
         self.settings["monitor_user"] = self.monitor_user_input.text().strip()
+        _vetted_pw = self._vetted_monitor_pass()
         try:
             import credentials as cred_mod
-            cred_mod.persist_monitor_pass(self.monitor_pass_input.text(), self.settings)
+            cred_mod.persist_monitor_pass(_vetted_pw, self.settings)
         except Exception:
-            self.settings["monitor_pass"] = self.monitor_pass_input.text()
+            self.settings["monitor_pass"] = _vetted_pw
         if hasattr(self, "monitor_https_chk"):
             self.settings["monitor_https"] = bool(self.monitor_https_chk.isChecked())
         else:

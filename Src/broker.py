@@ -585,6 +585,52 @@ def robinhood_pickle_path(pickle_name=""):
     return os.path.join(os.path.expanduser("~"), ".tokens", f"robinhood{pickle_name}.pickle")
 
 
+class _PlainDataUnpickler(pickle.Unpickler):
+    """Unpickler that refuses to import ANY global.
+
+    robin_stocks stores its session as a pickled dict of plain strings. A tampered file
+    could otherwise run arbitrary code at load time (pickle.load -> __reduce__). Plain
+    dict/str/bool/None/number data never needs find_class, so refusing it is lossless.
+    Replacing the format with JSON is not an option: robin_stocks itself writes/reads
+    this pickle on login, so we validate the file instead of changing the format.
+    """
+
+    def find_class(self, module, name):  # noqa: D401
+        raise pickle.UnpicklingError(f"global {module}.{name} not allowed in session file")
+
+
+def load_session_pickle_safe(path: str) -> dict:
+    """Load a robin_stocks session pickle without executing code. Raises on anything odd."""
+    if os.path.getsize(path) > 256 * 1024:  # real files are < 2 KB
+        raise ValueError("session file unexpectedly large")
+    with open(path, "rb") as f:
+        data = _PlainDataUnpickler(f).load()
+    if not isinstance(data, dict):
+        raise ValueError("session file is not a dict")
+    for k, v in data.items():
+        if not isinstance(k, str) or not isinstance(v, (str, int, float, bool, type(None))):
+            raise ValueError("session file contains non-plain data")
+    return data
+
+
+def quarantine_unsafe_session_file(path: str) -> bool:
+    """Before robin_stocks loads the pickle itself, move a non-plain file aside.
+
+    Returns True when a file was quarantined (user just logs in again).
+    """
+    try:
+        if not os.path.isfile(path):
+            return False
+        load_session_pickle_safe(path)
+        return False
+    except Exception:
+        try:
+            os.replace(path, path + ".rejected")
+            return True
+        except Exception:
+            return False
+
+
 def open_equity_sell_ids(orders, ticker: str) -> list[str]:
     """Open Robinhood equity sell/stop ids for this symbol. Buys are left alone."""
     want = str(ticker or "").replace("-USD", "").upper().strip()
@@ -637,6 +683,12 @@ class RobinhoodAdapter(BaseBroker):
             store_session = credentials.get("store_session", True)
 
             if email and password:
+                # robin_stocks unpickles the stored session itself; never let it see a file
+                # that holds anything but plain data.
+                try:
+                    quarantine_unsafe_session_file(robinhood_pickle_path())
+                except Exception:
+                    pass
                 login_data = r.login(
                     username=email,
                     password=password,
@@ -674,8 +726,7 @@ class RobinhoodAdapter(BaseBroker):
             return False, "no saved session"
 
         try:
-            with open(path, "rb") as f:
-                pickle_data = pickle.load(f)
+            pickle_data = load_session_pickle_safe(path)
             access_token = pickle_data["access_token"]
             token_type = pickle_data["token_type"]
         except Exception as e:
