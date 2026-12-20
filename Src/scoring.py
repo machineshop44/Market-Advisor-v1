@@ -1168,6 +1168,45 @@ def new_entry_clears_fees_ok(
     return True, ""
 
 
+_scan_futile_cache: dict = {}
+
+
+def crypto_scan_futile(broker_id, settings=None, *, equity=None, now=None) -> tuple[bool, str]:
+    """
+    True when a crypto scan CANNOT produce a buy right now, so a 45 s cadence only burns
+    Yahoo calls and log lines (1.46.11; research: intraday crypto signals do not survive
+    1-2% round-trip fees, evidence that does is daily/weekly).
+
+    Futile when (a) BTC is below its 200d (daily gate blocks every buy) or (b) even a perfect
+    score (100) cannot clear the fee bar. The scan is slowed, not removed, so the shadow
+    book keeps collecting data to recalibrate from. Cached 5 min; any error -> not futile.
+    """
+    s = settings or {}
+    if not bool(s.get("crypto_scan_throttle_when_futile", True)):
+        return False, ""
+    bid = str(broker_id or "").upper().replace("*", "")
+    ts = float(now if now is not None else time.time())
+    hit = _scan_futile_cache.get(bid)
+    if hit and ts - hit[0] < 300:
+        return hit[1], hit[2]
+    futile, why = False, ""
+    try:
+        import regime_daily as _rd
+        ok, w = _rd.crypto_daily_trend_ok(s)
+        if not ok:
+            futile, why = True, w
+        else:
+            ok2, w2 = new_entry_clears_fees_ok(
+                broker_id, "BTC", 100.0, is_crypto=True, equity=equity, settings=s,
+            )
+            if not ok2 and "Fee gate" in str(w2):
+                futile, why = True, "max score cannot clear the crypto fee bar"
+    except Exception:
+        futile, why = False, ""
+    _scan_futile_cache[bid] = (ts, futile, why)
+    return futile, why
+
+
 _realized_edge_cache: dict = {}
 
 
@@ -2886,6 +2925,16 @@ def risk_sizing_breakdown(equity, buying_power, stop_distance_pct, alloc_ceiling
         slots_for_sizing = max(1, min(remaining_slots, focus))
     else:
         slots_for_sizing = focus
+    # 1.46.11 slots from free buying power: slots are a function of what BP can actually fund,
+    # not only of equity tier. With $40 free and 6 focus slots a ticket would be ~$6.7 (barely
+    # above the broker minimum, splintering cash); BP funds 2 tickets of ~$20 instead.
+    # Never loosens a gate — it only decides how many ways to cut the cash that is already
+    # cleared to be spent, and it is a no-op whenever BP comfortably funds every slot.
+    ideal_ticket = max(3.0 * min_d, SLOT_IDEAL_TICKET_FLOOR)
+    bp_slots = max(1, int(deployable // ideal_ticket))
+    if bp_slots < slots_for_sizing:
+        out["bp_slots_cap"] = bp_slots
+        slots_for_sizing = bp_slots
     slot_target = deployable / float(slots_for_sizing)
     aim_raw = max(slot_target, alloc_base) * mult
     out["aim_raw"] = round(aim_raw, 2)
@@ -4219,6 +4268,30 @@ def estimate_round_trip_fee_pct(broker_id, ticker=None, asset_type=""):
     return one * 2.0
 
 
+STALE_EXTRA_BEYOND_COST = 0.010  # stale red exit must be 1% beyond round-trip friction
+SLOT_IDEAL_TICKET_FLOOR = 15.0   # sizing slots never cut free BP below ~3x min ticket / $15
+
+
+def stale_roi_threshold(fees, broker_id, ticker=None, asset_type="") -> float:
+    """
+    ROI below which a stale (held-too-long, still red) position is sold.
+
+    1.46.11: was a flat -1.2% (crypto) / -1.5% (stock). On RH crypto (~1.9% round trip)
+    -1.2% is inside the friction the position already paid, so the exit was mostly noise
+    plus a second fee. Now at least -(round-trip friction + 1%); equities keep their
+    existing -1.5% when that is already deeper. The hard stop stays the disaster line.
+    """
+    try:
+        base = float((fees or {}).get("stale_roi", -0.015))
+    except (TypeError, ValueError):
+        base = -0.015
+    try:
+        rt = float(estimate_round_trip_fee_pct(broker_id, ticker, asset_type))
+    except Exception:
+        rt = 0.0
+    return min(base, -(rt + STALE_EXTRA_BEYOND_COST))
+
+
 def swap_cost_covered(score_delta, funder_roi, round_trip_fee_pct, *, edge_per_pt=0.0012):
     """
     A recycle has to pay two round trips (sell the funder and buy the new name)
@@ -4581,6 +4654,19 @@ def pick_rotation_funding(
         float(MIN_ENTRY_EDGE_OVER_FEES_PCT),
     )
     edge_per_pt = float(params.get("score_to_edge_pct") or 0.0015)
+    # 1.46.11 (Novy-Marx & Velikov 2016: the buy/hold spread cuts turnover cost): a swap pays
+    # BOTH legs and discards the held position, so it must not be cheaper to clear than a
+    # fresh entry. Rotation used 0.0012-0.0015 edge/pt vs entry 0.0004 (crypto) / 0.0005
+    # (stock) — backwards. Cap it at the entry slope for the candidate's asset class; the
+    # recycle fee (1.25x RT) + buffer on top keeps rotation stricter than entry.
+    try:
+        _entry_slope = (
+            estimated_signal_edge_pct(41.0, is_crypto=bool(candidate_is_crypto), settings=settings)
+        )  # (41 - 40 base) * per_pt == per_pt
+        if _entry_slope > 0:
+            edge_per_pt = min(edge_per_pt, float(_entry_slope))
+    except Exception:
+        pass
     tnow = float(now if now is not None else time.time())
     block = str(block_reason or "")
     cluster_name = _parse_cluster_block(block)
@@ -4938,7 +5024,7 @@ def evaluate_holding(ticker, avg_cost, broker_id="ROBINHOOD", asset_type="", liv
         stale_min = float(fees.get("stale_minutes", 120) or 120)
         if (
             held_time_minutes >= stale_min
-            and roi < fees["stale_roi"]
+            and roi < stale_roi_threshold(fees, broker_id, ticker, asset_type)
             and not equity_stale_open_block(is_crypto=False)
         ):
             save_state(force=True)
@@ -4988,7 +5074,7 @@ def evaluate_holding(ticker, avg_cost, broker_id="ROBINHOOD", asset_type="", liv
     stale_min = float(fees.get("stale_minutes", 120) or 120)
     if (
         held_time_minutes >= stale_min
-        and roi < fees["stale_roi"]
+        and roi < stale_roi_threshold(fees, broker_id, ticker, asset_type)
         and not equity_stale_open_block(is_crypto=is_crypto_hold)
     ):
         save_state(force=True)

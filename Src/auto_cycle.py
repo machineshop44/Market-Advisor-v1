@@ -2412,6 +2412,23 @@ def equity_premarket_quote_ok(
     )
 
 
+ET_GAP_RISK_DEFAULT = ("NOK", "PLUG", "NIO", "SOFI", "CIFR")
+
+
+def et_gap_risk_symbols(settings=None) -> set:
+    """Names flattened at the ET close even with a stop (low-priced, news-driven gappers).
+    Setting `et_overnight_gap_risk_symbols`: comma string or list; empty string = none."""
+    s = settings or {}
+    raw = s.get("et_overnight_gap_risk_symbols", None)
+    if raw is None:
+        return set(ET_GAP_RISK_DEFAULT)
+    if isinstance(raw, (list, tuple, set)):
+        toks = [str(x) for x in raw]
+    else:
+        toks = str(raw).replace(";", ",").replace(" ", ",").split(",")
+    return {t.strip().upper() for t in toks if t.strip()}
+
+
 def et_eod_overnight_decision(
     ticker,
     *,
@@ -2441,12 +2458,25 @@ def et_eod_overnight_decision(
     if px <= 0 or cost <= 0:
         return "flatten", "no price/cost basis to judge"
     roi = (px - cost) / cost
+    # 1.46.11: hold-with-stop (overnight returns accrue overnight; flatten + re-buy pays the
+    # spread twice). The loss guard defaults to the stock hard stop (-3.5%) so it never
+    # conflicts with it (was "up at least 0.5%"); the guards below still flatten gap-risk
+    # names a stop cannot protect (a stop becomes a market order and gaps right through).
     try:
-        min_roi = float(s.get("et_overnight_hold_min_roi_pct", 0.5) or 0.0) / 100.0
+        _raw = s.get("et_overnight_hold_min_roi_pct", -3.5)
+        min_roi = float(-3.5 if _raw is None else _raw) / 100.0
     except (TypeError, ValueError):
-        min_roi = 0.005
+        min_roi = -0.035
     if not has_broker_stop:
         return "flatten", f"no broker stop (ROI {roi*100:+.2f}%)"
+    if str(ticker or "").upper().replace("-USD", "") in et_gap_risk_symbols(s):
+        return "flatten", f"high-gap-risk name (news-driven) — a stop cannot protect the gap"
+    try:
+        min_px = float(s.get("et_overnight_min_price", 2.0) or 0.0)
+    except (TypeError, ValueError):
+        min_px = 2.0
+    if min_px > 0 and px < min_px:
+        return "flatten", f"sub-${min_px:g} name gaps past its stop (px ${px:.2f})"
     if earnings_next:
         return "flatten", f"earnings before next open (ROI {roi*100:+.2f}%)"
     if overnight_intent:
@@ -2465,7 +2495,9 @@ def et_eod_overnight_decision(
         )
     if roi < min_roi:
         return "flatten", f"ROI {roi*100:+.2f}% < hold bar {min_roi*100:.1f}%"
-    return "hold", f"winner ROI {roi*100:+.2f}% on GTC stop — riding overnight"
+    if roi >= 0:
+        return "hold", f"winner ROI {roi*100:+.2f}% on GTC stop — riding overnight"
+    return "hold", f"ROI {roi*100:+.2f}% on GTC stop (guard -{abs(min_roi)*100:.1f}%) — holding overnight"
 
 
 def equity_eod_action_for_holding(

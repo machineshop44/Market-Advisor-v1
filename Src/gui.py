@@ -261,7 +261,9 @@ def load_settings():
         "attach_protective_stops": True,
         "et_flatten_before_close": True,
         "et_eod_flatten_mode": "smart",
-        "et_overnight_hold_min_roi_pct": 0.5,
+        "et_overnight_hold_min_roi_pct": -3.5,
+        "et_overnight_min_price": 2.0,
+        "et_overnight_gap_risk_symbols": "NOK,PLUG,NIO,SOFI,CIFR",
         "et_overnight_intent_max_loss_pct": 1.0,
         # Desk identity: swing (default) | intraday (equities R-ladder; hard-separated)
         "desk_mode": "swing",
@@ -294,7 +296,9 @@ def load_settings():
         "crypto_vol_target_enabled": True,  # trim crypto tickets when BTC 30d vol > 40%
         "crypto_vol_target_pct": 40.0,
         "crypto_vol_size_floor": 0.5,
-        "crypto_dip_watch": True,           # PAPER-track -12%/24h flushes; never trades
+        "crypto_dip_watch": True,
+        "crypto_scan_throttle_when_futile": True,
+        "crypto_scan_idle_interval_sec": 1800,           # PAPER-track -12%/24h flushes; never trades
         "crypto_dip_drop_pct": 12.0,
         "crypto_dip_hold_days": 3,
         "equity_daily_trend_gate": False,   # optional SPY < 200d insurance for new equity buys
@@ -451,6 +455,14 @@ def load_settings():
     try:
         if abs(float(defaults.get("max_entry_spread_pct_stock", 0.35)) - 0.60) < 1e-9:
             defaults["max_entry_spread_pct_stock"] = 0.35
+    except (TypeError, ValueError):
+        pass
+    # 1.46.11 hold-with-stop: the old ET overnight bar was "up >= +0.5%" (flatten everything
+    # else at 15:50, then re-buy next day = spread paid twice). Move only the untouched old
+    # default to "not down more than the 3.5% stock stop".
+    try:
+        if abs(float(defaults.get("et_overnight_hold_min_roi_pct", -3.5)) - 0.5) < 1e-9:
+            defaults["et_overnight_hold_min_roi_pct"] = -3.5
     except (TypeError, ValueError):
         pass
     if defaults.get("interval_crypto", 30) < 30: defaults["interval_crypto"] = 30
@@ -12513,10 +12525,10 @@ class MarketAdvisorGUI(QMainWindow):
             str(self.settings.get("et_eod_flatten_mode", "smart") or "smart").lower() != "all"
         )
         self.et_hold_winners_chk.setToolTip(
-            "Selective flatten: keep ET names up ≥ "
-            f"{float(self.settings.get('et_overnight_hold_min_roi_pct', 0.5) or 0.5):.1f}% "
+            "Hold-with-stop: keep ET names not down more than "
+            f"{abs(float(self.settings.get('et_overnight_hold_min_roi_pct', -3.5) or -3.5)):.1f}% "
             "that have a live GTC broker stop and no earnings before the next open. "
-            "Losers, unstopped names and earnings names are still sold at ~15:50. "
+            "Deeper losers, unstopped, earnings, sub-$2 and gap-risk names (et_overnight_gap_risk_symbols) are still sold at ~15:50. "
             "Off = flatten everything."
         )
         eod_opts.addWidget(self.et_hold_winners_chk)
@@ -17739,11 +17751,31 @@ class MarketAdvisorGUI(QMainWindow):
             except Exception:
                 _intraday_desk = False
                 _dm_q = None
+            _crypto_iv = self._interval_with_focus(broker_name, "interval_crypto", 45)
+            try:
+                # 1.46.11: a scan that cannot clear the fee bar (or BTC < 200d) only burns API
+                # calls — slow it to a heartbeat so shadow-book data keeps accruing.
+                import scoring as _sc_scan
+                _eq_scan = 0.0
+                try:
+                    _eq_scan = float(
+                        self.get_effective_balances(broker_name, prefer_cache=True)[0] or 0.0
+                    )
+                except Exception:
+                    _eq_scan = 0.0
+                _futile, _futile_why = _sc_scan.crypto_scan_futile(
+                    broker_name, self.settings, equity=_eq_scan,
+                )
+                if _futile:
+                    _crypto_iv = max(
+                        float(_crypto_iv),
+                        float(self.settings.get("crypto_scan_idle_interval_sec", 1800) or 1800),
+                    )
+            except Exception:
+                pass
             if (
                 not _intraday_desk
-                and now - self.last_crypto_time[broker_name] >= self._interval_with_focus(
-                    broker_name, "interval_crypto", 45
-                )
+                and now - self.last_crypto_time[broker_name] >= _crypto_iv
             ):
                 rest, rest_why = self._buy_engines_should_rest(broker_name, engine="CRYPTO")
                 if rest:

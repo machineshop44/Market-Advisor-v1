@@ -28,7 +28,13 @@ def _clear_mem():
 
 
 class OpportunitySwapTests(unittest.TestCase):
+    def setUp(self):
+        # See RotateToClearFloorTests: legacy crypto slope keeps the cluster mechanics testable.
+        self._saved_slope = scoring.CRYPTO_EDGE_PER_PT
+        scoring.CRYPTO_EDGE_PER_PT = 0.0012
+
     def tearDown(self):
+        scoring.CRYPTO_EDGE_PER_PT = self._saved_slope
         _clear_mem()
 
     def test_safer_posture_disabled(self):
@@ -103,9 +109,11 @@ class OpportunitySwapTests(unittest.TestCase):
             skip_regime_check=True,
         )
         self.assertIsNone(fund)
+        # 1.46.11: a 15-pt gap no longer clears (edge/pt capped at the 0.0005 entry slope);
+        # a 40-pt gap = 2.0% edge covers recycle fee + buffer.
         fund2 = scoring.pick_rotation_funding(
             "NVDA",
-            55,
+            80,
             False,
             [
                 {
@@ -252,7 +260,15 @@ class OpportunitySwapTests(unittest.TestCase):
 class RotateToClearFloorTests(unittest.TestCase):
     """Desk/algo parity: rotate to clear RH crypto floor — never lower the floor."""
 
+    def setUp(self):
+        # 1.46.11: rotation edge/pt is capped at the entry slope (crypto 0.0004), which makes
+        # crypto swaps unreachable on purpose. These tests exercise the FLOOR mechanics, so
+        # restore the legacy slope for them only.
+        self._saved_slope = scoring.CRYPTO_EDGE_PER_PT
+        scoring.CRYPTO_EDGE_PER_PT = 0.0012
+
     def tearDown(self):
+        scoring.CRYPTO_EDGE_PER_PT = self._saved_slope
         _clear_mem()
         scoring._rotate_day_counts.clear()
 

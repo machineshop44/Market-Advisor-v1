@@ -61,8 +61,15 @@ def test_eod_holds_stopped_winner():
     assert "riding overnight" in why
 
 
-def test_eod_flattens_small_loser_like_amc():
+def test_eod_holds_small_loser_with_stop_under_hold_with_stop():
+    # 1.46.11: AMC -0.4% used to flatten (bar was +0.5%) and be re-bought next day (spread
+    # paid twice). A stopped, event-free name inside the -3.5% guard now holds.
     action, why = _decide(price=2.765)
+    assert action == "hold" and "holding overnight" in why
+
+
+def test_eod_flattens_loser_past_the_guard():
+    action, why = _decide(price=2.60)  # -6.3%
     assert action == "flatten"
     assert "hold bar" in why
 
