@@ -234,6 +234,8 @@ def build_trader_context(
         "connected": bool(connected),
         "halted": bool(halted),
         "advisor_gate": bool(advisor_gate),
+        "crypto_gate_on": bool(s.get("crypto_daily_trend_gate", True)),
+        "supports_crypto": bool(supports_crypto),
         "engines": engines,
         "regime": {
             "equity_ok": regime_equity_ok,
@@ -303,6 +305,27 @@ def format_regime_chip(ctx: dict | None) -> tuple[str, str, str]:
             parts.append("BTC …")
     elif ctx.get("broker") == "Coinbase" or cr_ok is not None:
         parts.append("BTC turbulence only")
+    # 1.46.9: the daily BTC 200d bear gate used to be invisible — Home could read green
+    # while every crypto buy was being skipped. Cache-only (no network on the UI thread).
+    crypto_cash = False
+    if (ctx.get("supports_crypto", True) is not False) and (
+        ctx.get("broker") in ("Coinbase", "Robinhood") or cr_ok is not None
+    ):
+        try:
+            import regime_daily as _rd
+            gs = _rd.crypto_gate_status(
+                {"crypto_daily_trend_gate": bool(ctx.get("crypto_gate_on", True))}
+            )
+        except Exception:
+            gs = {"state": "unknown", "text": ""}
+        if gs.get("state") == "blocked":
+            crypto_cash = True
+            parts.append(gs["text"])
+            tips.append(
+                "Crypto bear gate: new crypto buys paused while BTC is below its 200-day "
+                "average (fast-signal edge is negative after fees). Stocks are unaffected. "
+                "Turn off in Settings → crypto_daily_trend_gate."
+            )
     if blocked:
         label = "Regime BLOCKED (on purpose): " + " · ".join(parts)
         tip = " · ".join(tips) if tips else label
@@ -316,6 +339,8 @@ def format_regime_chip(ctx: dict | None) -> tuple[str, str, str]:
         label = "Regime: " + " · ".join(parts)
         tip = " · ".join(tips) if tips else label
         color = "#2E7D32" if parts else "#555"
+        if crypto_cash:
+            color = "#EF6C00"  # amber: partly paused, not a full block
     return label, tip, color
 
 

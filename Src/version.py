@@ -14,12 +14,13 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.8"
+__version__ = "1.46.9"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
     "All-day trader: BTC 200d crypto bear gate, vol-sized crypto tickets, paper dip watch, "
-    "optional SPY 200d gate, tighter stock spread cap, maker-fill counters."
+    "optional SPY 200d gate, tighter stock spread cap, maker-fill counters; "
+    "HALT clears advisor queue, BP prefilter matches sizing, 200d gate on Home chip."
 )
 
 

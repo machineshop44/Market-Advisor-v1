@@ -11386,7 +11386,7 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.crypto_trend_gate_chk.setToolTip(
             "Below BTC's 200d average every fast crypto rule we tested lost money after "
-            "Coinbase fees (1.8% round trip). Blocks NEW buys only; exits and holds unchanged."
+            "crypto costs (~1.8-2.4% round trip incl. spread). Blocks NEW buys only; exits and holds unchanged."
         )
         desk_outer.addWidget(self.crypto_trend_gate_chk)
         self.crypto_vol_target_chk = QCheckBox(
@@ -14637,6 +14637,14 @@ class MarketAdvisorGUI(QMainWindow):
             # broker's persisted arm intent (not just E*TRADE) so nothing silently re-arms.
             self._set_broker_arm_intent(name, False)
         self.log_event("[HALT] Panic Halt All — all brokers disarmed, queues cleared.")
+        # A pending Advisor/phone approval must not buy after a deliberate HALT.
+        try:
+            import advisor_queue as _aq_halt
+            n_rej = int(_aq_halt.reject_all() or 0)
+            if n_rej:
+                self.log_event(f"[HALT] Rejected {n_rej} pending advisor proposal(s).")
+        except Exception:
+            pass
         self._note_exits_still_managed(halted)
         self._panic_halted = True
         self._update_autotrade_ui()
@@ -22657,6 +22665,9 @@ class MarketAdvisorGUI(QMainWindow):
                     else:
                         held.add(tu)
                         open_count += 1
+                        # Keep the max-open gate in step with sizing: with
+                        # max_buys_per_cycle > 1 a second buy must see this slot taken.
+                        slot_count = int(slot_count) + 1
                     buys_done += 1
                     if spent:
                         bp = max(0.0, bp - float(spent))

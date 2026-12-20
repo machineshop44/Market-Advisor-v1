@@ -153,6 +153,28 @@ def crypto_daily_trend_ok(
     )
 
 
+def crypto_gate_status(settings: Optional[dict] = None) -> dict:
+    """
+    UI-safe view of the BTC 200d gate: CACHE ONLY — never touches the network, so the
+    Home chip can call it on the Qt thread. state: blocked | ok | off | unknown.
+    """
+    if not _flag(settings, "crypto_daily_trend_gate", True):
+        return {"state": "off", "text": "BTC 200d gate off"}
+    try:
+        snap = trend_snapshot("BTC-USD", fetch=lambda s, p: [])
+    except Exception:
+        snap = None
+    if not snap or not snap.get("sma200"):
+        return {"state": "unknown", "text": ""}
+    close, sma = float(snap["close"]), float(snap["sma200"])
+    if close < sma:
+        return {
+            "state": "blocked",
+            "text": f"crypto cash: BTC ${close:,.0f} < 200d ${sma:,.0f}",
+        }
+    return {"state": "ok", "text": f"BTC above 200d (${sma:,.0f})"}
+
+
 def crypto_vol_size_mult(
     settings: Optional[dict] = None,
     *,

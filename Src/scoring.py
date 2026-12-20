@@ -4471,6 +4471,15 @@ def buy_candidate_affordable(
             util = util / 100.0
     except (TypeError, ValueError):
         util = 0.88
+    # Small books deploy 95-98% (micro_full_deploy_overrides) — use the same number
+    # here or a $5.60 book is dropped pre-rank at 88% while sizing would allow it.
+    if bool(settings.get("auto_scale_growth", True)):
+        try:
+            mu = micro_full_deploy_overrides(equity).get("target_bp_utilization_pct")
+            if mu:
+                util = max(util, float(mu) / 100.0)
+        except Exception:
+            pass
     util = min(0.99, max(0.50, util))
     deployable = max(0.0, bp * util)
     if deployable + 1e-9 < min_d:
