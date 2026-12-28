@@ -3213,12 +3213,13 @@ class MarketAdvisorGUI(QMainWindow):
         offset_pct=None,
         fee_paid=None,
         engine=None,
+        broker_override=None,
         **_extra,
     ):
         confirmed = ("Filled" in status) or ("[PAPER]" in status)
         if "Pending" in status:
             confirmed = False
-        broker_name = self.cycle_broker_name
+        broker_name = broker_override or self.cycle_broker_name
         broker = self.brokers.get(broker_name)
         broker_id = getattr(broker, "broker_id", None) or str(broker_name).upper()
         # Prefer explicit fee_paid; else last fill fee stashed by confirm_order
@@ -9872,6 +9873,12 @@ class MarketAdvisorGUI(QMainWindow):
         select_bar.addWidget(select_all_btn)
         select_bar.addWidget(deselect_all_btn)
         select_bar.addStretch()
+        self.clear_dust_btn = QPushButton("Clear Dust…")
+        self.clear_dust_btn.setToolTip(
+            "Find tiny leftover balances and close the ones you pick. Nothing is sold until you confirm."
+        )
+        self.clear_dust_btn.clicked.connect(self.open_dust_cleanup)
+        select_bar.addWidget(self.clear_dust_btn)
         select_bar.addWidget(refresh_holdings_btn)
         layout.addLayout(select_bar)
 
@@ -17943,7 +17950,8 @@ class MarketAdvisorGUI(QMainWindow):
             if nudge is not None:
                 nudge.setText(
                     f"⚠ ~{format_money(total)} locked in untradeable/dust "
-                    f"({sample}{more}) — not deployable BP. Sell in broker app if possible."
+                    f"({sample}{more}) — not deployable BP. Use Portfolio → Clear Dust "
+                    "for leftovers, or the broker app for OTC/delisted names."
                 )
                 nudge.setVisible(True)
         else:
@@ -21484,6 +21492,284 @@ class MarketAdvisorGUI(QMainWindow):
         if suppress_repair:
             self._suppress_stop_repair(broker_name, ticker, sec=900)
 
+    # --- dust cleanup -------------------------------------------------------
+    def _dust_block_reason(self, plan):
+        """Why this cleanup row must be left alone right now ('' = allowed)."""
+        import dust_cleanup as dc
+        import working_orders as wo
+        b, t = plan["broker"], plan["ticker"]
+        adapter = self.brokers.get(b)
+        if adapter is None or not getattr(adapter, "is_connected", False):
+            return f"{b} is not connected."
+        allowed = getattr(adapter, "_orders_allowed", None)
+        if callable(allowed):
+            ok, why = allowed()
+            if not ok:
+                return why
+        try:
+            if wo.has_open_sell(b, t) or wo.has_open_buy(b, t):
+                return "An order is already working on this name."
+        except Exception:
+            pass
+        if plan["is_crypto"]:
+            if plan["action"] in (dc.TOPUP, dc.ALIGN):
+                pause = self._buy_pause_reason(b)
+                if pause:
+                    return f"Top-up blocked: {pause}"
+                _eq, bp = self.get_broker_balances(b)
+                if dc.dec(bp) < plan["topup_cost"] * dc.dec("1.03"):
+                    return f"Needs about ${plan['topup_cost']:.2f} of buying power for the top-up."
+            return ""
+        if str(self.get_equity_session_info().get("label") or "") != "REGULAR":
+            return "Fractional stock leftovers can only be sold during regular hours (9:30–4 ET)."
+        if _auto_cycle.is_bankruptcy_q_ticker(t):
+            return "Delisted name. Close it in the broker app."
+        try:
+            import pdt_guard as pdt
+            if pdt.would_be_day_trade(b, t):
+                return "Bought today. Wait until the next session so this does not use a day trade."
+        except Exception:
+            return "Could not check day-trade status."
+        if b == "Robinhood":
+            ok, _iid, why = adapter._rh_equity_sellable(t)
+            if not ok:
+                return str(why) or "Robinhood cannot trade this name."
+        return ""
+
+    def open_dust_cleanup(self):
+        if getattr(self, "_dust_busy", False):
+            return
+        self._dust_busy = True
+        self.set_working_state(True, "Looking for dust…")
+        self._run_quiet_task(self._bg_scan_dust, self._on_dust_scanned, self._on_dust_failed)
+
+    def _on_dust_failed(self, err):
+        self._dust_busy = False
+        self._dust_in_flight = set()
+        self.set_working_state(False)
+        self.log_event(f"[DUST] Cleanup error: {err}")
+        QMessageBox.warning(self, "Clear Dust", f"Dust cleanup stopped: {err}")
+
+    def _bg_scan_dust(self):
+        import dust_cleanup as dc
+        regular = str(self.get_equity_session_info().get("label") or "") == "REGULAR"
+        plans = []
+        for b in BROKER_NAMES:
+            adapter = self.brokers.get(b)
+            if self.paper_mode:
+                for h in self.get_broker_holdings(b) or []:
+                    t = str(h.get("ticker") or "")
+                    px = dc.dec(adapter.get_live_price(t) if adapter else 0)
+                    q = dc.dec(h.get("shares"))
+                    crypto = "crypto" in str(h.get("type") or "").lower() or t.upper() in KNOWN_CRYPTOS
+                    if dc.is_dust_candidate(b, q, px, is_crypto=crypto, cost=h.get("cost")):
+                        p = dc.plan_equity(b, t, q, px, regular_session=True)
+                        p.update(is_crypto=crypto, asset_type="cryptocurrency" if crypto else "stock",
+                                 note="Paper mode: remove this simulated leftover.")
+                        plans.append(p)
+                continue
+            if adapter is None or not getattr(adapter, "is_connected", False):
+                continue
+            try:
+                if b == "Coinbase":
+                    costs = {str(h.get("ticker") or "").upper(): h.get("cost")
+                             for h in (adapter.get_current_holdings() or []) if isinstance(h, dict)}
+                    rows = adapter.dust_holdings()
+                    for row in rows:
+                        row["cost"] = costs.get(row["ticker"]) or 0.0
+                else:
+                    rows = self.get_broker_holdings(b)
+                found = dc.scan_broker(
+                    b, adapter, rows, regular_session=regular, fee_rate=0.01,
+                    cost_for=self._avg_cost_for,
+                    is_known_crypto=lambda s: s in KNOWN_CRYPTOS,
+                )
+            except Exception as e:
+                self.log_event(f"[DUST] [{b}] Scan failed: {e}")
+                continue
+            for p in found:
+                if p["action"] != dc.BLOCKED:
+                    why = self._dust_block_reason(p)
+                    if why:
+                        dc.block(p, why)
+                plans.append(p)
+        return plans
+
+    def _on_dust_scanned(self, plans):
+        import dust_cleanup as dc
+        self._dust_busy = False
+        self.set_working_state(False)
+        if not plans:
+            QMessageBox.information(self, "Clear Dust", "No dust or leftover positions were found.")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Clear Dust")
+        dlg.resize(ui_px(820), ui_px(420))
+        lay = QVBoxLayout(dlg)
+        intro = QLabel(
+            "Pick the leftovers to close. Direct sells are selected for you. Rows that need a "
+            "small buy first stay off until you turn them on, because they cost trading fees."
+        )
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        table = QTableWidget(len(plans), 4)
+        table.setHorizontalHeaderLabels(["Position", "Value", "Action", "Details"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        names = {dc.SELL: "Sell", dc.TOPUP: "Buy, then sell all",
+                 dc.ALIGN: "Try aligning buy", dc.BLOCKED: "Can't clear now"}
+        for i, p in enumerate(plans):
+            item = QTableWidgetItem(f"{p['broker']}  {p['ticker']}")
+            if p["action"] == dc.BLOCKED:
+                item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
+            else:
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if p["action"] == dc.SELL else Qt.Unchecked)
+            table.setItem(i, 0, item)
+            val = float(p["value"])
+            table.setItem(i, 1, QTableWidgetItem("<$0.01" if val < 0.01 else format_money(val)))
+            table.setItem(i, 2, QTableWidgetItem(names[p["action"]]))
+            d = QTableWidgetItem(p["note"])
+            d.setToolTip(p["note"])
+            table.setItem(i, 3, d)
+        hdr = table.horizontalHeader()
+        for c in range(3):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.Stretch)
+        table.setWordWrap(True)
+        table.setAlternatingRowColors(True)
+        table.setShowGrid(False)
+        table.setSelectionMode(QAbstractItemView.NoSelection)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        lay.addWidget(table)
+        row = QHBoxLayout()
+        row.addStretch()
+        cancel = QPushButton("Cancel")
+        go = QPushButton("Clear Selected")
+        go.setStyleSheet(action_btn_style("danger"))
+        cancel.clicked.connect(dlg.reject)
+        go.clicked.connect(dlg.accept)
+        go.setEnabled(any(p["action"] != dc.BLOCKED for p in plans))
+        row.addWidget(cancel)
+        row.addWidget(go)
+        lay.addLayout(row)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        chosen = [p for i, p in enumerate(plans)
+                  if p["action"] != dc.BLOCKED and table.item(i, 0).checkState() == Qt.Checked]
+        if not chosen:
+            return
+        mode = "[PAPER SIMULATION]" if self.paper_mode else "[LIVE MONEY]"
+        lines = [f"{mode} Close these leftovers:", ""]
+        for p in chosen:
+            lines.append(f"• {p['broker']} {p['ticker']}: {names[p['action']]}")
+            if p["action"] in (dc.TOPUP, dc.ALIGN):
+                lines.append(f"    buys up to ${p['topup_max']:.2f} and sells it straight back")
+        if QMessageBox.question(self, "Confirm Dust Cleanup", "\n".join(lines),
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self._dust_busy = True
+        self.set_working_state(True, "Clearing dust…")
+        self._run_quiet_task(
+            lambda: self._bg_clear_dust(chosen, allow_topup=True),
+            self._on_dust_cleared, self._on_dust_failed,
+        )
+
+    def _bg_clear_dust(self, plans, allow_topup=False):
+        import dust_cleanup as dc
+        import working_orders as wo
+        out = []
+        inflight = getattr(self, "_dust_in_flight", None)
+        if not isinstance(inflight, set):
+            inflight = self._dust_in_flight = set()
+        for p in plans:
+            b, t = p["broker"], p["ticker"]
+            if self.paper_mode:
+                book = self.sandbox_holdings.get(b, {})
+                pos = book.pop(t, None)
+                if pos:
+                    proceeds = float(p["price"]) * float(pos.get("shares") or 0)
+                    self.sandbox_cash[b] = self.sandbox_cash.get(b, 0.0) + proceeds
+                    self.cost_basis_cache.get(b, {}).pop(t, None)
+                    self._journal_fill(
+                        "SELL", t, p["asset_type"], float(p["price"]),
+                        f"[PAPER] Dust Sell-All Simulated ({format_currency(proceeds)})",
+                        dollars=proceeds, qty=float(pos.get("shares") or 0),
+                        reason="DUST_CLEAR", broker_override=b,
+                    )
+                out.append({"ok": True, "message": "Cleared (paper).", "plan": p, "stranded": False})
+                continue
+            try:
+                why = self._dust_block_reason(p)
+                if why:
+                    out.append({"ok": False, "message": why, "plan": p, "stranded": False})
+                    continue
+                inflight.add((b, t))
+                self._cancel_protective_stop(b, t, p["asset_type"])
+                if b == "Robinhood" and not p["is_crypto"]:
+                    self.brokers[b].cancel_open_equity_sells(t)
+
+                def _journal(rec, b=b, p=p):
+                    qty, px = float(rec["qty"]), float(rec["price"])
+                    status = str(rec["status"] or "")
+                    if rec["pending"] and rec["order_id"]:
+                        wo.register(broker=b, order_id=rec["order_id"], side=rec["side"],
+                                    ticker=rec["ticker"], qty=qty, dollars=qty * px, status="pending")
+                    elif rec["filled"] and rec["order_id"]:
+                        wo.resolve(b, rec["order_id"], "filled")
+                    if rec["side"] == "BUY" and rec["filled"]:
+                        self._record_buy_cost(b, rec["ticker"], px, qty)
+                    self._journal_fill(
+                        rec["side"], rec["ticker"], p["asset_type"], px, status,
+                        dollars=qty * px, qty=qty, order_id=rec["order_id"],
+                        quote_price=px, fill_price=px, reason="DUST_CLEAR",
+                        engine="DUST", broker_override=b,
+                    )
+
+                cash = None
+                if p["action"] in (dc.TOPUP, dc.ALIGN):
+                    cash = self.get_broker_balances(b)[1]
+                res = dc.run_plan(self.brokers[b], p, allow_topup=allow_topup,
+                                  cash=cash, journal=_journal)
+                sold = [f for f in res["fills"] if f["side"] == "SELL" and f["filled"]]
+                if sold and not res["stranded"]:
+                    self.cost_basis_cache.get(b, {}).pop(t, None)
+                    self._clear_protective_gap(b, t)
+                    self._after_confirmed_sell_fill(
+                        b, t, p["asset_type"], float(p["price"]), float(sold[-1]["qty"]),
+                        "DUST_CLEAR", avg_before=0.0, full_exit=True,
+                    )
+            except Exception as e:
+                res = {"ok": False, "message": f"Error: {e}", "plan": p, "stranded": False}
+            finally:
+                inflight.discard((b, t))
+            out.append(res)
+        return out
+
+    def _on_dust_cleared(self, results):
+        self._dust_busy = False
+        self.set_working_state(False)
+        lines = []
+        touched = set()
+        for r in results or []:
+            p = r["plan"]
+            line = f"{p['broker']} {p['ticker']}: {r['message']}"
+            lines.append(line)
+            self.log_event(f"[DUST] {line}")
+            touched.add(p["broker"])
+            if r.get("stranded"):
+                try:
+                    self.send_discord_alert(f"Dust cleanup needs attention. {line}", urgent=True,
+                                            prefix="[RISK]", broker=p["broker"])
+                except Exception:
+                    pass
+        if len(touched) == 1:
+            self._schedule_portfolio_refresh_after_fill(next(iter(touched)), reason="dust cleanup")
+        elif touched:
+            self._schedule_portfolio_refresh_after_fill("", reason="dust cleanup")
+        if lines:
+            QMessageBox.information(self, "Clear Dust", "\n".join(lines))
+
     def execute_portfolio_trades(self, auto_mode=False):
         total_rows = self.portfolio_table.rowCount()
         if total_rows == 0: return
@@ -23767,6 +24053,9 @@ class MarketAdvisorGUI(QMainWindow):
             for item in sell_list or []:
                 ticker = item.get("ticker")
                 row_broker = item.get("broker") or self.cycle_broker_name
+                if (row_broker, str(ticker).upper()) in (getattr(self, "_dust_in_flight", None) or ()):
+                    deferred.append(str(ticker).upper())
+                    continue
                 self._cycle_broker = row_broker
                 _flags = _auto_cycle.order_session_flags(row_broker, session)
                 use_ext = bool(_flags["use_ext"])
@@ -25381,15 +25670,51 @@ class MarketAdvisorGUI(QMainWindow):
             notes.append(f"[{broker_name}] [TRADER] freeing capital — peel {ticker} ({why})")
         try:
             self._pending_journal_meta = {"reason": "TRADER_PEEL", "score": 0}
-            self.execute_sell_order(
+            status = self.execute_sell_order(
                 ticker, asset_type, float(price or 0), float(shares or 0),
                 offset, use_ext, market_hours=market_hours,
                 allow_fractional=True, sell_all=True, sell_reason="trader_peel",
             )
+            self.log_event(f"[{broker_name}] [TRADER] peel {ticker}: {status}")
         except Exception as e:
             self.log_event(f"[TRADER] peel {ticker} failed: {e}")
         finally:
             self._pending_journal_meta = None
+
+    def _auto_clear_dust(self, broker_name, meta, notes):
+        """Direct-sell one sub-$1 leftover. Never tops up. True once this name is settled."""
+        import dust_cleanup as dc
+        t = str(meta.get("ticker") or "").upper()
+        crypto = bool(meta.get("is_crypto"))
+        shares = float(meta.get("shares") or 0)
+        px = float(meta.get("value") or 0) / shares if shares else 0.0
+        if not crypto:
+            if shares >= 1:
+                return True
+            if str(self.get_equity_session_info().get("label") or "") != "REGULAR":
+                return False
+        adapter = self.brokers.get(broker_name)
+        if adapter is None or not hasattr(adapter, "dust_balance"):
+            return True
+        if getattr(self, "_dust_busy", False):
+            return False
+        plans = dc.scan_broker(broker_name, adapter, [{
+            "ticker": t, "shares": shares, "price": px, "cost": meta.get("avg_cost") or 0,
+            "type": "crypto" if crypto else "stock",
+        }], regular_session=True)
+        if not plans:
+            return True
+        plan = plans[0]
+        if plan["action"] != dc.SELL:
+            msg = f"[DUST] [{broker_name}] {t} can't be sold directly. See Portfolio → Clear Dust."
+        else:
+            res = self._bg_clear_dust([plan], allow_topup=False)[0]
+            msg = f"[DUST] [{broker_name}] {t}: {res['message']}"
+        if notes is not None:
+            notes.append(msg)
+        else:
+            self.log_event(msg)
+        return True
 
     def _peel_stuck_capital(
         self, broker_name, holdings_meta, notes, *, market_hours,
@@ -25428,10 +25753,10 @@ class MarketAdvisorGUI(QMainWindow):
                 price=(float(m.get("value") or 0) / float(m.get("shares") or 1)) if m.get("shares") else 0,
                 asset_type="cryptocurrency" if m.get("is_crypto") else "stock",
             )
-        if not allow_fractional:
-            return
         for m in holdings_meta or []:
             if not isinstance(m, dict):
+                continue
+            if not m.get("is_crypto") and not allow_fractional:
                 continue
             try:
                 val = float(m.get("value") or 0)
@@ -25448,6 +25773,10 @@ class MarketAdvisorGUI(QMainWindow):
                 continue
             rec = store.get((str(broker_name), t)) or {}
             if rec and int(rec.get("hits") or 1) < 2:
+                continue
+            if not self.paper_mode:
+                if self._auto_clear_dust(broker_name, m, notes):
+                    done.add(mark)
                 continue
             done.add(mark)
             self._one_capital_peel(

@@ -195,6 +195,7 @@ def build_equity_order_xml(
     market_session="REGULAR",
     preview_id=None,
     stop_price=None,
+    quantity_type="QUANTITY",
 ):
     """Build PreviewOrderRequest / PlaceOrderRequest XML body."""
     symbol = str(symbol).upper().replace("-USD", "")
@@ -227,7 +228,7 @@ def build_equity_order_xml(
         f"<symbol>{symbol}</symbol>"
         "</Product>"
         f"<orderAction>{order_action}</orderAction>"
-        "<quantityType>QUANTITY</quantityType>"
+        f"<quantityType>{quantity_type}</quantityType>"
         f"<quantity>{qty}</quantity>"
         "</Instrument>"
         "</Order>"
@@ -1258,6 +1259,76 @@ class ETradeAdapter(BaseBroker):
         except Exception:
             return ""
 
+    # --- dust cleanup surface (see dust_cleanup.py) ---
+    def dust_balance(self, ticker, is_crypto=False):
+        import dust_cleanup as dc
+        try:
+            rows = self.get_current_holdings()
+        except Exception:
+            return None
+        if rows is None:
+            return None
+        if isinstance(rows, dict):
+            rows = [dict(v, ticker=k) for k, v in rows.items() if isinstance(v, dict)]
+        sym = str(ticker).replace("-USD", "").upper()
+        for h in rows:
+            if isinstance(h, dict) and str(h.get("ticker") or "").upper() == sym:
+                q = dc.dec(h.get("shares"))
+                return q, q
+        return Decimal(0), Decimal(0)
+
+    def dust_sell_equity(self, ticker, qty):
+        """Preview-gated fractional close: only place what E*TRADE previewed unchanged."""
+        import dust_cleanup as dc
+        ok, reason = self._orders_allowed()
+        if not ok:
+            return dc.order_result(False, reason)
+        if not self.is_connected or not self.client or not self.account_id_key:
+            return dc.order_result(False, "E*TRADE not connected")
+        qty_d = dc.floor_to(dc.dec(qty), Decimal("0.001"))
+        if qty_d <= 0 or qty_d >= 1:
+            return dc.order_result(False, "Not a fractional leftover.")
+        err = ""
+        for qtype in ("ALL_I_OWN", "QUANTITY"):
+            common = dict(
+                client_order_id=uuid.uuid4().hex[:18], symbol=ticker, order_action="SELL",
+                quantity=float(qty_d), price_type="MARKET", market_session="REGULAR",
+                quantity_type=qtype,
+            )
+            try:
+                preview = self.client.preview_equity_order(
+                    self.account_id_key, build_equity_order_xml(**common)
+                )
+            except Exception as e:
+                err = str(e)
+                continue
+            preview_id = _extract_preview_id(preview)
+            seen = _preview_quantities(preview)
+            if preview_id is None or "rounded down" in str(preview).lower():
+                err = str(preview)[:240]
+                continue
+            if not seen or any(abs(dc.dec(s) - qty_d) > Decimal("0.0005") for s in seen):
+                err = "E*TRADE preview did not match the fractional amount."
+                continue
+            try:
+                placed = self.client.place_equity_order(
+                    self.account_id_key, build_equity_order_xml(**common, preview_id=preview_id)
+                )
+            except Exception as e:
+                return dc.order_result(False, f"E*TRADE sell error: {e}")
+            oid = _extract_order_id(placed)
+            if not oid:
+                return dc.order_result(False, f"E*TRADE sell error: {placed}")
+            self._last_order_meta[str(oid)] = {
+                "side": "SELL", "qty": float(qty_d), "symbol": str(ticker).upper(),
+            }
+            filled, state = self.confirm_order(oid, timeout_sec=15)
+            if filled:
+                return dc.order_result(True, f"E*TRADE Dust Sell-All Filled ({dc.fmt_qty(qty_d)})",
+                                       oid, qty=qty_d)
+            return dc.order_result(False, f"E*TRADE Dust Sell-All Pending ({state})", oid, pending=True)
+        return dc.order_result(False, f"E*TRADE's API would not take this fractional sale. {err}".strip())
+
     def position_is_dust(self, ticker, shares, price, asset_type=""):
         try:
             notional = float(shares) * float(price)
@@ -1447,6 +1518,23 @@ def parse_etrade_bid_ask(data, symbol=None):
         if bid > 0 and ask > 0:
             return bid, ask
     return None
+
+
+def _preview_quantities(data):
+    """Share quantities echoed back by an order preview."""
+    out, stack = [], [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if str(k).lower() in ("quantity", "orderedquantity") and not isinstance(v, (dict, list)):
+                    if _f(v) > 0:
+                        out.append(v)
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(node, list):
+            stack.extend(node)
+    return out
 
 
 def _extract_preview_id(data):

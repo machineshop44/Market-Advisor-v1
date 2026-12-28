@@ -308,6 +308,22 @@ def _rh_parse_qty(raw):
         return 0.0
 
 
+def _exact_qty(raw):
+    """Broker quantity as Decimal without float round-tripping where possible."""
+    if isinstance(raw, dict):
+        for key in ("amount", "value", "quantity", "qty"):
+            if raw.get(key) not in (None, ""):
+                raw = raw.get(key)
+                break
+        else:
+            return Decimal(0)
+    try:
+        d = Decimal(str(raw)) if raw not in (None, "") else Decimal(0)
+    except Exception:
+        return Decimal(0)
+    return d if d.is_finite() and d > 0 else Decimal(0)
+
+
 def _rh_crypto_position_qty(pos):
     """
     Best total qty for a RH crypto position.
@@ -1004,7 +1020,7 @@ class RobinhoodAdapter(BaseBroker):
             self._crypto_inc_cache[ticker] = inc
         return inc, min_qty
 
-    def _rh_crypto_market_order(self, side, ticker, qty_str):
+    def _rh_crypto_market_order(self, side, ticker, qty_str, collar_pct=0.0, ref_id=None):
         """
         Market crypto order with the collar price on the pair's real tick.
         robin_stocks.order_crypto rounds sub-cent prices to 6 decimals (BONK
@@ -1025,6 +1041,9 @@ class RobinhoodAdapter(BaseBroker):
         q = q if isinstance(q, dict) else {}
         key = "bid_price" if side == "sell" else "ask_price"
         raw_px = q.get(key) or q.get("mark_price")
+        if collar_pct and raw_px:
+            bump = Decimal(str(collar_pct))
+            raw_px = Decimal(str(raw_px)) * ((1 - bump) if side == "sell" else (1 + bump))
         tick = info.get("min_order_price_increment")
         price_str = rh_crypto_collar_price(raw_px, tick, side)
         if not price_str:
@@ -1034,7 +1053,7 @@ class RobinhoodAdapter(BaseBroker):
             "currency_pair_id": pair_id,
             "price": price_str,
             "quantity": qty_str,
-            "ref_id": str(uuid4()),
+            "ref_id": ref_id or str(uuid4()),
             "side": side,
             "time_in_force": "gtc",
             "type": "market",
@@ -1049,6 +1068,135 @@ class RobinhoodAdapter(BaseBroker):
         if isinstance(body, dict) and "id" not in body:
             body.setdefault("http_status", getattr(res, "status_code", None))
         return body
+
+    # --- dust cleanup surface (see dust_cleanup.py) ---
+    def dust_balance(self, ticker, is_crypto):
+        clean = str(ticker).replace("-USD", "").upper()
+        if not is_crypto:
+            total, avail = self._rh_equity_qty_pair(clean)
+            if total is None:
+                return None
+            return _exact_qty(total), _exact_qty(avail or 0)
+        try:
+            positions = r.crypto.get_crypto_positions()
+        except Exception:
+            return None
+        if not isinstance(positions, list):
+            return None
+        for pos in positions:
+            if not isinstance(pos, dict) or _rh_crypto_symbol(pos) != clean:
+                continue
+            total = _exact_qty(pos.get("quantity"))
+            if total <= 0:
+                total = _exact_qty(_rh_crypto_position_qty(pos))
+            raw_avail = pos.get("quantity_available")
+            avail = _exact_qty(raw_avail) if raw_avail is not None else total
+            return total, min(avail, total)
+        return Decimal(0), Decimal(0)
+
+    def dust_release(self, ticker):
+        clean = str(ticker).replace("-USD", "").upper()
+        try:
+            info = r.crypto.get_crypto_info(clean) or {}
+            pair_id = info.get("id")
+            for o in r.orders.get_all_open_crypto_orders() or []:
+                if (isinstance(o, dict) and o.get("currency_pair_id") == pair_id
+                        and str(o.get("side") or "").lower() == "sell"):
+                    self.cancel_order(o.get("id"), is_crypto=True)
+        except Exception:
+            pass
+
+    def dust_limits(self, ticker):
+        clean = str(ticker).replace("-USD", "").upper()
+        try:
+            info = r.crypto.get_crypto_info(clean)
+            if not isinstance(info, dict):
+                return None
+            if str(info.get("tradability") or "tradable") != "tradable":
+                return None
+            step = _exact_qty(info.get("min_order_quantity_increment"))
+            if step <= 0:
+                return None
+            min_qty = max(step, _exact_qty(info.get("min_order_size")))
+            ba = self.get_bid_ask(clean, "crypto")
+            if not ba:
+                return None
+            asset = info.get("asset_currency") if isinstance(info.get("asset_currency"), dict) else {}
+            fine = _exact_qty(asset.get("increment"))
+            return {
+                "step": step, "min_qty": min_qty, "min_notional": Decimal("0.02"),
+                "topup": Decimal("1.25"), "topup_fallback": Decimal("5.25"),
+                "fine_step": fine if 0 < fine < step else Decimal(0),
+                "try_exact": True, "bid": _exact_qty(ba[0]), "ask": _exact_qty(ba[1]),
+            }
+        except Exception:
+            return None
+
+    def dust_order(self, side, ticker, qty, *, exact=False, attempt=0):
+        from uuid import uuid4
+        import dust_cleanup as dc
+        clean = str(ticker).replace("-USD", "").upper()
+        qty_s = dc.fmt_qty(Decimal(qty))
+        collar = 0.005 if side == "buy" else min(0.03, 0.01 * (attempt + 1))
+        ref = str(uuid4())
+        try:
+            res = self._rh_crypto_market_order(side, clean, qty_s, collar_pct=collar, ref_id=ref)
+        except Exception as e:
+            res = {"detail": str(e) or repr(e)}
+            if side == "buy":
+                return dc.order_result(False, f"No confirmation from Robinhood ({res['detail']})",
+                                       pending=True)
+        if res is None and side == "buy":
+            return dc.order_result(False, "No response from Robinhood", pending=True)
+        oid = res.get("id") if isinstance(res, dict) else None
+        if not oid:
+            err = self._format_rh_order_error(res, what=f"crypto {side} {clean}")
+            low = err.lower()
+            size = any(k in low for k in ("too small", "at least", "minimum", "min ", "422", "400"))
+            return dc.order_result(False, err, size_reject=size)
+        ok, state = self.confirm_order(oid, is_crypto=True, timeout_sec=20)
+        label = "Dust Top-up" if side == "buy" else "Dust Sell-All"
+        if ok:
+            return dc.order_result(True, f"Crypto {label} Filled ({qty_s})", oid, qty=qty)
+        dead = ("cancelled", "canceled", "rejected", "failed")
+        if str(state or "").lower() not in dead:
+            self.cancel_order(oid, is_crypto=True)
+            ok2, state = self.confirm_order(oid, is_crypto=True, timeout_sec=6)
+            if ok2:
+                return dc.order_result(True, f"Crypto {label} Filled ({qty_s})", oid, qty=qty)
+        done = str(state or "").lower() in dead
+        part = Decimal(0)
+        if side == "buy":
+            try:
+                part = _exact_qty((r.orders.get_crypto_order_info(oid) or {}).get("cumulative_quantity"))
+            except Exception:
+                part = Decimal(qty)  # unknown: go check the balance and unwind
+        return dc.order_result(
+            False, f"Crypto {label} {state if done else 'Pending'} ({state})", oid,
+            pending=not done, partial=part > 0, qty=part or qty,
+        )
+
+    def dust_sell_equity(self, ticker, qty):
+        import dust_cleanup as dc
+        sellable, _iid, why = self._rh_equity_sellable(ticker)
+        if not sellable:
+            return dc.order_result(False, str(why))
+        try:
+            res = r.order_sell_fractional_by_quantity(
+                ticker, float(qty), timeInForce="gfd",
+                extendedHours=False, market_hours="regular_hours",
+            )
+        except Exception as e:
+            return dc.order_result(False, str(e) or repr(e))
+        if not (isinstance(res, dict) and res.get("id")):
+            return dc.order_result(False, self._format_rh_order_error(res, what=f"sell {ticker}"))
+        oid = res["id"]
+        ok, state = self.confirm_order(oid, is_crypto=False, timeout_sec=20)
+        if ok:
+            return dc.order_result(True, f"Dust Sell-All Filled ({dc.fmt_qty(qty)})", oid, qty=qty)
+        dead = str(state).lower() in ("cancelled", "canceled", "rejected", "failed")
+        return dc.order_result(False, f"Dust Sell-All {'Pending' if not dead else state} ({state})",
+                               oid, pending=not dead)
 
     def position_is_dust(self, ticker, shares, price, asset_type=""):
         """True when RH cannot sell this size (crypto min qty or stock <$1 fractional)."""
@@ -2597,6 +2745,122 @@ class CoinbaseAdapter(BaseBroker):
         if fetched:
             self._product_limits_cache[clean] = (time.time(), dict(limits))
         return limits
+
+    # --- dust cleanup surface (see dust_cleanup.py) ---
+    def dust_holdings(self):
+        """Coin balances including the sub-$1 leftovers hidden from Portfolio."""
+        out = []
+        if not self.is_connected:
+            return out
+        skip = {"USD", "USDC", "USDT", "DAI", "PYUSD", "EUR", "GBP", "EURC", "GUSD"}
+        for acc in self._fetch_all_accounts() or []:
+            if not isinstance(acc, dict):
+                continue
+            cur = str(acc.get("currency") or "").upper().strip()
+            if str(acc.get("type") or "") in ("ACCOUNT_TYPE_STAKED_FUNDS", "ACCOUNT_TYPE_VAULT"):
+                continue
+            qty = _exact_qty(acc.get("available_balance")) + _exact_qty(acc.get("hold"))
+            if qty <= 0 or not cur or cur in skip:
+                continue
+            data = self._dust_product(cur)
+            if not data:
+                continue
+            px = float(_exact_qty(data.get("price")))
+            if px > 0 and float(qty) * px < 5.0:
+                out.append({"ticker": cur, "shares": qty, "cost": 0.0,
+                            "type": "Ready (Crypto)", "price": px, "mark": px})
+        return out
+
+    def _dust_product(self, ticker):
+        try:
+            data = self._cb_payload(self._cb_call(self.client.get_product, product_id=f"{ticker}-USD"))
+        except Exception:
+            return {}
+        if not isinstance(data, dict) or data.get("trading_disabled") or data.get("is_disabled") \
+                or data.get("cancel_only") or data.get("view_only"):
+            return {}
+        return data
+
+    def dust_balance(self, ticker, is_crypto=True):
+        clean = str(ticker).replace("-USD", "").upper()
+        accounts = self._fetch_all_accounts() or []
+        if not accounts:
+            return None
+        for acc in accounts:
+            if isinstance(acc, dict) and str(acc.get("currency") or "").upper() == clean:
+                avail = _exact_qty(acc.get("available_balance"))
+                return avail + _exact_qty(acc.get("hold")), avail
+        return Decimal(0), Decimal(0)
+
+    def dust_release(self, ticker):
+        try:
+            self.cancel_open_sells(ticker)
+        except Exception:
+            pass
+
+    def dust_limits(self, ticker):
+        clean = str(ticker).replace("-USD", "").upper()
+        data = self._dust_product(clean)
+        if not data:
+            return None
+        step = _exact_qty(data.get("base_increment"))
+        if step <= 0:
+            return None
+        min_n = max(Decimal("1.00"), _exact_qty(data.get("quote_min_size")))
+        ba = self.get_bid_ask(clean, "crypto")
+        px = _exact_qty(data.get("price"))
+        bid, ask = (_exact_qty(ba[0]), _exact_qty(ba[1])) if ba else (px, px)
+        return {
+            "step": step, "min_qty": max(step, _exact_qty(data.get("base_min_size"))),
+            "min_notional": min_n * Decimal("1.05"), "topup": min_n * Decimal("1.25"),
+            "fine_step": Decimal(0), "try_exact": False, "bid": bid, "ask": ask,
+            "tick": _exact_qty(data.get("price_increment") or data.get("quote_increment")),
+        }
+
+    def dust_order(self, side, ticker, qty, *, exact=False, attempt=0):
+        from uuid import uuid4
+        import dust_cleanup as dc
+        ok, reason = self._orders_allowed()
+        if not ok:
+            return dc.order_result(False, reason)
+        clean = str(ticker).replace("-USD", "").upper()
+        product = f"{clean}-USD"
+        qty_s = dc.fmt_qty(Decimal(qty))
+        cid = str(uuid4())
+        label = "Dust Top-up" if side == "buy" else "Dust Sell-All"
+        try:
+            if side == "buy":
+                lim = self.dust_limits(clean)
+                if not lim or lim["tick"] <= 0:
+                    return dc.order_result(False, f"No Coinbase book for {clean}")
+                # Fixed base size keeps the combined balance on a whole step.
+                px = dc.ceil_to(lim["ask"] * Decimal("1.01"), lim["tick"])
+                res = self._cb_call(self.client.limit_order_ioc_buy, client_order_id=cid,
+                                    product_id=product, base_size=qty_s, limit_price=dc.fmt_qty(px))
+            else:
+                res = self._cb_call(self.client.market_order_sell, client_order_id=cid,
+                                    product_id=product, base_size=qty_s)
+            data = self._cb_payload(res)
+        except Exception as e:
+            return dc.order_result(False, str(e), pending=side == "buy")
+        if not data.get("success"):
+            return dc.order_result(False, str(data.get("error_response") or "rejected"))
+        oid = self._extract_order_id(data)
+        if not oid:
+            return dc.order_result(False, "Coinbase gave no order id", pending=True)
+        filled, state = self.confirm_order(oid, is_crypto=True, timeout_sec=15)
+        if filled:
+            return dc.order_result(True, f"Coinbase {label} Filled ({qty_s})", oid, qty=qty)
+        dead = str(state or "").lower() in ("cancelled", "canceled", "expired", "failed", "rejected")
+        if not dead:
+            self.cancel_order(oid, is_crypto=True)
+            filled, state = self.confirm_order(oid, is_crypto=True, timeout_sec=6)
+            if filled:
+                return dc.order_result(True, f"Coinbase {label} Filled ({qty_s})", oid, qty=qty)
+            dead = str(state or "").lower() in ("cancelled", "canceled", "expired", "failed", "rejected")
+        part = _exact_qty(self._order_filled_value(oid)[0]) if side == "buy" else Decimal(0)
+        return dc.order_result(False, f"Coinbase {label} {state if dead else 'Pending'} ({state})",
+                               oid, pending=not dead, partial=part > 0, qty=part or qty)
 
     def position_is_dust(self, ticker, shares, price, asset_type=""):
         """True when Coinbase cannot market-sell this size (base/quote mins)."""
