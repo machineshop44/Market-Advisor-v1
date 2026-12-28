@@ -90,7 +90,8 @@ def _is_confirmed_fill(row: dict) -> bool:
     if row.get("confirmed") is False:
         return False
     status = str(row.get("status") or "")
-    if "Fail" in status or "Skipped" in status or "Pending" in status:
+    low = status.lower()
+    if "fail" in low or "error" in low or "skipped" in low or "pending" in low:
         return False
     if row.get("confirmed") is True:
         return True

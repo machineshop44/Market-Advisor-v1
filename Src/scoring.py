@@ -1171,7 +1171,27 @@ def new_entry_clears_fees_ok(
 _scan_futile_cache: dict = {}
 
 
-def crypto_scan_futile(broker_id, settings=None, *, equity=None, now=None) -> tuple[bool, str]:
+def _crypto_max_score_fee_blocked(broker_id, settings=None, *, equity=None) -> bool:
+    """True when even score 100 cannot clear the crypto fee bar. Local math + cached journal."""
+    s = settings or {}
+    need = min_entry_edge_pct(
+        broker_id, "BTC", "cryptocurrency", equity=equity, settings=s,
+    )
+    if _is_et_weekend():
+        try:
+            mult = float(s.get("crypto_weekend_edge_mult", 1.5) or 1.0)
+        except (TypeError, ValueError):
+            mult = 1.5
+        if mult > 1.0:
+            need *= mult
+    rmult, _rtag = realized_crypto_edge_mult(broker_id, s)
+    if rmult > 1.0:
+        need *= rmult
+    edge = estimated_signal_edge_pct(100.0, is_crypto=True, settings=s)
+    return edge + 1e-12 < need
+
+
+def crypto_scan_futile(broker_id, settings=None, *, equity=None, now=None, cache_only=False) -> tuple[bool, str]:
     """
     True when a crypto scan CANNOT produce a buy right now, so a 45 s cadence only burns
     Yahoo calls and log lines (1.46.11; research: intraday crypto signals do not survive
@@ -1180,30 +1200,41 @@ def crypto_scan_futile(broker_id, settings=None, *, equity=None, now=None) -> tu
     Futile when (a) BTC is below its 200d (daily gate blocks every buy) or (b) even a perfect
     score (100) cannot clear the fee bar. The scan is slowed, not removed, so the shadow
     book keeps collecting data to recalibrate from. Cached 5 min; any error -> not futile.
+
+    cache_only=True is the Qt-thread path: BTC 200d comes from crypto_gate_status (cache
+    only, never Yahoo). A cold cache does not fetch and does not count as futile by itself.
     """
     s = settings or {}
     if not bool(s.get("crypto_scan_throttle_when_futile", True)):
         return False, ""
     bid = str(broker_id or "").upper().replace("*", "")
     ts = float(now if now is not None else time.time())
-    hit = _scan_futile_cache.get(bid)
+    cache_key = (bid, bool(cache_only))
+    hit = _scan_futile_cache.get(cache_key)
     if hit and ts - hit[0] < 300:
         return hit[1], hit[2]
     futile, why = False, ""
     try:
         import regime_daily as _rd
-        ok, w = _rd.crypto_daily_trend_ok(s)
-        if not ok:
-            futile, why = True, w
-        else:
-            ok2, w2 = new_entry_clears_fees_ok(
-                broker_id, "BTC", 100.0, is_crypto=True, equity=equity, settings=s,
-            )
-            if not ok2 and "Fee gate" in str(w2):
+        if cache_only:
+            gs = _rd.crypto_gate_status(s)
+            if str(gs.get("state") or "") == "blocked":
+                futile, why = True, str(gs.get("text") or "BTC below 200d")
+            elif _crypto_max_score_fee_blocked(broker_id, s, equity=equity):
                 futile, why = True, "max score cannot clear the crypto fee bar"
+        else:
+            ok, w = _rd.crypto_daily_trend_ok(s)
+            if not ok:
+                futile, why = True, w
+            else:
+                ok2, w2 = new_entry_clears_fees_ok(
+                    broker_id, "BTC", 100.0, is_crypto=True, equity=equity, settings=s,
+                )
+                if not ok2 and "Fee gate" in str(w2):
+                    futile, why = True, "max score cannot clear the crypto fee bar"
     except Exception:
         futile, why = False, ""
-    _scan_futile_cache[bid] = (ts, futile, why)
+    _scan_futile_cache[cache_key] = (ts, futile, why)
     return futile, why
 
 

@@ -14,7 +14,7 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.11"
+__version__ = "1.46.12"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
@@ -23,7 +23,9 @@ VERSION_NOTE = (
     "HALT clears advisor queue, BP prefilter matches sizing, 200d gate on Home chip; "
     "monitor source allowlist + weak-password rule, safe RH session load, flatten stop re-attach; "
     "ET holds stopped names overnight (loss guard + gap-risk list), stale exit clears round-trip cost + 1%, "
-    "rotation never looser than entry, futile crypto scan throttled, slots capped by free BP."
+    "rotation never looser than entry, futile crypto scan throttled, slots capped by free BP; "
+    "sell errors count as failures, no BIG WIN on a failed sell, E*TRADE error 30 waits for "
+    "REGULAR, crypto throttle stays cache-only on the UI thread."
 )
 
 

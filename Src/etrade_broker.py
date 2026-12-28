@@ -45,6 +45,18 @@ def etrade_symbol(ticker) -> str:
     return str(ticker or "").replace("-USD", "").upper().strip()
 
 
+def etrade_extended_disclosure_unsigned(err) -> bool:
+    """E*TRADE place/preview error 30: Extended Hours Disclosure was not signed."""
+    text = str(err or "")
+    body = str(getattr(err, "body", "") or "")
+    blob = f"{text} {body}".lower()
+    if "extended hours disclosure" in blob or "extended-hours disclosure" in blob:
+        return True
+    if "[30]" in text or "<code>30</code>" in body.lower().replace(" ", ""):
+        return "disclosure" in blob
+    return False
+
+
 def etrade_overnight_eligible(ticker) -> bool:
     return etrade_symbol(ticker) in ETRADE_OVERNIGHT_ETFS
 
@@ -338,6 +350,10 @@ class ETradeAdapter(BaseBroker):
         self.supports_fractional_equities = False
         # EXTENDED + EXTO (overnight ETF list). See resolve_etrade_market_session.
         self.supports_extended_hours = True
+        # Set when the API returns error 30 (Extended Hours Disclosure not signed).
+        # Cleared on the next successful login so a newly signed agreement is picked up.
+        self._ext_disclosure_unsigned = False
+        self._ext_disclosure_logged = False
         self.supports_options = False
         # GTC sell-stop on whole shares; fractional remainder stays on software TTP.
         self.supports_protective_stops = True
@@ -484,6 +500,8 @@ class ETradeAdapter(BaseBroker):
             # Probe only a key that list_accounts() just returned.
             self.client.get_balance(self.account_id_key)
             self.is_connected = True
+            self._ext_disclosure_unsigned = False
+            self._ext_disclosure_logged = False
             store_etrade_secret("access_token", env, self.client.access_token)
             store_etrade_secret("access_token_secret", env, self.client.access_token_secret)
             return True, "Success"
@@ -503,6 +521,8 @@ class ETradeAdapter(BaseBroker):
         self.is_connected = False
         self.account_id_key = None
         self.accounts = []
+        self._ext_disclosure_unsigned = False
+        self._ext_disclosure_logged = False
 
     def ensure_session(self):
         """
@@ -749,15 +769,38 @@ class ETradeAdapter(BaseBroker):
             now_et = None
 
         if label:
-            return resolve_etrade_market_session(label, now_et=now_et, ticker=ticker)
+            sess, why = resolve_etrade_market_session(label, now_et=now_et, ticker=ticker)
+        else:
+            # No label — fall back to flags from the caller.
+            mh = str(market_hours or "").strip().lower()
+            if mh in ("all_day_hours", "overnight", "exto"):
+                sess, why = resolve_etrade_market_session("OVERNIGHT", now_et=now_et, ticker=ticker)
+            elif bool(use_ext_hours) or mh in ("extended_hours", "extended"):
+                sess, why = "EXTENDED", ""
+            else:
+                sess, why = "REGULAR", ""
+        return self._defer_unsigned_extended(sess, why)
 
-        # No label — fall back to flags from the caller.
-        mh = str(market_hours or "").strip().lower()
-        if mh in ("all_day_hours", "overnight", "exto"):
-            return resolve_etrade_market_session("OVERNIGHT", now_et=now_et, ticker=ticker)
-        if bool(use_ext_hours) or mh in ("extended_hours", "extended"):
-            return "EXTENDED", ""
-        return "REGULAR", ""
+    def _defer_unsigned_extended(self, sess, why):
+        """After error 30, EXTENDED/EXTO orders wait for REGULAR instead of retrying."""
+        if why or not sess:
+            return sess, why
+        if str(sess).upper() in ("EXTENDED", "EXTO") and getattr(self, "_ext_disclosure_unsigned", False):
+            return (
+                "",
+                "Skipped: E*TRADE extended-hours disclosure unsigned (error 30) — "
+                "defer until REGULAR; sign the Extended Hours agreement to trade pre/post",
+            )
+        return sess, why
+
+    def note_extended_disclosure_unsigned(self, err) -> bool:
+        """Latch error 30. Returns True the first time so the caller can log one line."""
+        if not etrade_extended_disclosure_unsigned(err):
+            return False
+        self._ext_disclosure_unsigned = True
+        first = not bool(getattr(self, "_ext_disclosure_logged", False))
+        self._ext_disclosure_logged = True
+        return first
 
     def place_buy_order(self, ticker, asset_type, price, trade_dollars, offset_pct, use_ext_hours,
                         market_hours="regular_hours", allow_fractional=True, session_label=None):
@@ -833,6 +876,16 @@ class ETradeAdapter(BaseBroker):
             preview = self.client.preview_equity_order(self.account_id_key, preview_xml)
             preview_id = _extract_preview_id(preview)
             if preview_id is None:
+                if self.note_extended_disclosure_unsigned(preview) or (
+                    getattr(self, "_ext_disclosure_unsigned", False)
+                    and etrade_extended_disclosure_unsigned(preview)
+                ):
+                    return (
+                        "Skipped: E*TRADE extended-hours disclosure unsigned (error 30) — "
+                        "defer until REGULAR; sign the Extended Hours agreement to trade pre/post",
+                        0.0,
+                        None,
+                    )
                 return f"Preview failed: {preview}", 0.0, None
             place_xml = build_equity_order_xml(
                 client_order_id=client_order_id,
@@ -894,6 +947,20 @@ class ETradeAdapter(BaseBroker):
                 order_id,
             )
         except Exception as e:
+            if self.note_extended_disclosure_unsigned(e):
+                return (
+                    "Skipped: E*TRADE extended-hours disclosure unsigned (error 30) — "
+                    "defer until REGULAR; sign the Extended Hours agreement to trade pre/post",
+                    0.0,
+                    None,
+                )
+            if getattr(self, "_ext_disclosure_unsigned", False) and etrade_extended_disclosure_unsigned(e):
+                return (
+                    "Skipped: E*TRADE extended-hours disclosure unsigned (error 30) — "
+                    "defer until REGULAR",
+                    0.0,
+                    None,
+                )
             return f"E*TRADE buy error: {e}", 0.0, None
 
     def place_sell_order(self, ticker, asset_type, price, shares_val, offset_pct, use_ext_hours,
@@ -1012,6 +1079,15 @@ class ETradeAdapter(BaseBroker):
                 except Exception:
                     pass
             if preview_id is None:
+                if self.note_extended_disclosure_unsigned(preview) or (
+                    getattr(self, "_ext_disclosure_unsigned", False)
+                    and etrade_extended_disclosure_unsigned(preview)
+                ):
+                    return (
+                        "Skipped: E*TRADE extended-hours disclosure unsigned (error 30) — "
+                        "defer until REGULAR; sign the Extended Hours agreement to trade pre/post",
+                        None,
+                    )
                 return f"Preview failed: {preview}", None
             place_xml = build_equity_order_xml(
                 client_order_id=client_order_id,
@@ -1059,6 +1135,15 @@ class ETradeAdapter(BaseBroker):
                 order_id,
             )
         except Exception as e:
+            if self.note_extended_disclosure_unsigned(e) or (
+                getattr(self, "_ext_disclosure_unsigned", False)
+                and etrade_extended_disclosure_unsigned(e)
+            ):
+                return (
+                    "Skipped: E*TRADE extended-hours disclosure unsigned (error 30) — "
+                    "defer until REGULAR; sign the Extended Hours agreement to trade pre/post",
+                    None,
+                )
             return f"E*TRADE sell error: {e}", None
 
     def place_protective_stop(self, ticker, asset_type, quantity, entry_price, stop_pct,

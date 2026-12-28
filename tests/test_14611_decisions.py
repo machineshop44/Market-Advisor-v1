@@ -143,6 +143,7 @@ def test_scan_throttle_can_be_disabled_and_is_cached(monkeypatch):
 def test_director_uses_the_throttle_and_keeps_scanning_for_the_shadow_book():
     g = _read("Src", "gui.py")
     assert "crypto_scan_futile(" in g and "crypto_scan_idle_interval_sec" in g
+    assert "cache_only=True" in g
     # throttled, not removed: the CRYPTO task is still enqueued on the longer interval
     assert 'task = (broker_name, "CRYPTO")' in g
 

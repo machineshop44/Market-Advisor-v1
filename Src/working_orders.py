@@ -201,7 +201,8 @@ def expire_stale(*, ttl_sec: float = 28800.0, now: Optional[float] = None) -> in
 def should_book_fill(status: str, *, spent: float = 0.0) -> bool:
     """True only when status clearly indicates a filled order (basis/stop safe)."""
     st = str(status or "")
-    if "Fail" in st or "Skipped" in st:
+    low = st.lower()
+    if "fail" in low or "error" in low or "reject" in low or "skipped" in low:
         return False
     if "[PAPER]" in st:
         return True

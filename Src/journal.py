@@ -209,7 +209,8 @@ def export_fills_csv(path, days=7, limit=8000):
             side = str(row.get("side") or "").upper()
             if side not in ("BUY", "SELL"):
                 continue
-            if any(x in status for x in ("Fail", "Skipped", "Reject")):
+            low = status.lower()
+            if any(x in low for x in ("fail", "error", "skipped", "reject")):
                 continue
             out = {k: row.get(k, "") for k in fields}
             w.writerow(out)

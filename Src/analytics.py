@@ -47,7 +47,8 @@ def _is_fill(row: dict) -> bool:
     if row.get("confirmed") is False:
         return False
     status = str(row.get("status") or "")
-    if "Fail" in status or "Skipped" in status or "Pending" in status:
+    low = status.lower()
+    if "fail" in low or "error" in low or "skipped" in low or "pending" in low:
         return False
     if row.get("confirmed") is True:
         return True
@@ -428,7 +429,8 @@ def summarize_round_trips(rows: list[dict], *, broker: str | None = None) -> dic
         if side not in ("BUY", "SELL"):
             continue
         status = str(row.get("status") or "")
-        if "Fail" in status or "Reject" in status:
+        low_st = status.lower()
+        if "fail" in low_st or "error" in low_st or "reject" in low_st:
             failed[b] = failed.get(b, 0) + 1
             continue
         if not _is_fill(row):

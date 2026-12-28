@@ -3368,7 +3368,7 @@ class MarketAdvisorGUI(QMainWindow):
         if (
             (not is_crypto_buy)
             and broker_name == "Robinhood"
-            and "Fail" in st0
+            and _auto_cycle.order_status_is_failure(st0)
             and str(market_hours) != "all_day_hours"
             and ("hours mismatch" in st0.lower() or "market hours mismatch" in st0.lower())
         ):
@@ -3383,7 +3383,7 @@ class MarketAdvisorGUI(QMainWindow):
             )
             if isinstance(result2, tuple) and len(result2) >= 3:
                 st2 = str(result2[0] or "")
-                if "Fail" not in st2 or (
+                if (not _auto_cycle.order_status_is_failure(st2)) or (
                     "hours mismatch" not in st2.lower()
                     and "market hours mismatch" not in st2.lower()
                 ):
@@ -3457,8 +3457,7 @@ class MarketAdvisorGUI(QMainWindow):
         )
         filled_ok = (
             spent and spent > 0
-            and "Fail" not in str(status)
-            and "Skipped" not in str(status)
+            and _auto_cycle.order_status_accepted(status)
             and "Filled" in str(status)
         )
         if filled_ok:
@@ -3801,7 +3800,7 @@ class MarketAdvisorGUI(QMainWindow):
         if (
             (not is_crypto_pre)
             and broker_name == "Robinhood"
-            and "Fail" in st0
+            and _auto_cycle.order_status_is_failure(st0)
             and str(market_hours) != "all_day_hours"
             and ("hours mismatch" in st0.lower() or "market hours mismatch" in st0.lower())
         ):
@@ -3816,7 +3815,7 @@ class MarketAdvisorGUI(QMainWindow):
             )
             if isinstance(result2, tuple):
                 st2 = str(result2[0] or "")
-                if "Fail" not in st2 and "Skipped" not in st2:
+                if _auto_cycle.order_status_accepted(st2):
                     status, order_id = result2[0], (result2[1] if len(result2) > 1 else None)
                 elif "hours mismatch" in st2.lower() or "market hours mismatch" in st2.lower():
                     # Flip extendedHours once more (RH clock vs our clock disagreement)
@@ -3838,8 +3837,7 @@ class MarketAdvisorGUI(QMainWindow):
         # Only clear basis on a confirmed fill — bare "submitted" must not wipe TTP/ROI
         st = str(status or "")
         filled = (
-            "Fail" not in st
-            and "Skipped" not in st
+            _auto_cycle.order_status_accepted(st)
             and ("Filled" in st or "[PAPER]" in st)
         )
         try:
@@ -3907,7 +3905,7 @@ class MarketAdvisorGUI(QMainWindow):
                     wo.resolve(broker_name, order_id, "filled")
                 elif "Skipped" in st and "cancel" in st.lower():
                     wo.resolve(broker_name, order_id, "cancelled")
-                elif "Fail" not in st and "Skipped" not in st:
+                elif _auto_cycle.order_status_accepted(st):
                     wo.register(
                         broker=broker_name,
                         order_id=order_id,
@@ -3921,7 +3919,9 @@ class MarketAdvisorGUI(QMainWindow):
             pass
         # Don't journal session/eligibility skips — those are deferred and would spam Recent Trades
         st_l = st.lower()
-        exit_failed = ("Fail" in st) or ("Skipped" in st)
+        exit_failed = (
+            _auto_cycle.order_status_is_failure(st) or _auto_cycle.order_status_is_skipped(st)
+        )
         working_sell_open = False
         try:
             import working_orders as _wo_chk
@@ -14933,7 +14933,7 @@ class MarketAdvisorGUI(QMainWindow):
         for fill in fills:
             st = str(fill.get("status") or "")
             self.log_event(f"[RISK] [{fill.get('ticker')}] flatten: {st}")
-            if "Fail" not in st and "Skipped" not in st:
+            if _auto_cycle.order_status_accepted(st):
                 n_ok += 1
         try:
             from activity_log_util import discord_broker_from_fills
@@ -17763,9 +17763,17 @@ class MarketAdvisorGUI(QMainWindow):
                     )
                 except Exception:
                     _eq_scan = 0.0
+                # Cache-only: director_tick is the Qt thread. A cold BTC cache must
+                # not call Yahoo here (that froze clicks after the 1.46.11 install).
                 _futile, _futile_why = _sc_scan.crypto_scan_futile(
-                    broker_name, self.settings, equity=_eq_scan,
+                    broker_name, self.settings, equity=_eq_scan, cache_only=True,
                 )
+                try:
+                    import regime_daily as _rd_warm
+                    if str(_rd_warm.crypto_gate_status(self.settings).get("state") or "") == "unknown":
+                        _rd_warm.warm_btc_cache_async()
+                except Exception:
+                    pass
                 if _futile:
                     _crypto_iv = max(
                         float(_crypto_iv),
@@ -20323,7 +20331,7 @@ class MarketAdvisorGUI(QMainWindow):
         for fill in payload.get("fills") or []:
             st = str(fill.get("status") or "")
             self.log_event(f"[EOD] [{fill.get('ticker')}] flatten: {st}")
-            if "Fail" not in st and "Skipped" not in st:
+            if _auto_cycle.order_status_accepted(st):
                 n_ok += 1
         try:
             from activity_log_util import eod_flatten_discord_label
@@ -21506,7 +21514,7 @@ class MarketAdvisorGUI(QMainWindow):
                     "cash stays put until that order fills"
                 )
                 return False
-            ok = "Fail" not in st and "Skipped" not in st
+            ok = _auto_cycle.order_status_accepted(st)
             fills.append({
                 "ticker": ft,
                 "status": status,
@@ -22668,7 +22676,7 @@ class MarketAdvisorGUI(QMainWindow):
                         floor_label="RH crypto floor",
                     ):
                         continue
-                ok = "Fail" not in status and "Skipped" not in status
+                ok = _auto_cycle.order_status_accepted(status)
                 working = bool(ok and _auto_cycle.buy_order_is_working_unfilled(status))
                 filled = bool(ok and not working)
                 if (not ok) and _auto_cycle.buy_status_should_backoff(status):
@@ -23029,7 +23037,7 @@ class MarketAdvisorGUI(QMainWindow):
                         self._drop_ghost_sell_from_book(row_broker, ticker, st, notes)
                     except Exception:
                         pass
-                elif "Fail" not in st and "Skipped" not in st:
+                elif _auto_cycle.order_status_accepted(st):
                     self._clear_sell_fail_backoff(row_broker, ticker)
                 # If RH just told us this ticker can't frac in ext hours, don't keep retrying
                 if (
@@ -23047,7 +23055,7 @@ class MarketAdvisorGUI(QMainWindow):
                         notes,
                     )
                     # Still record one execution line this cycle (first rejection), then defer later
-                ok = "Fail" not in status and "Skipped" not in status
+                ok = _auto_cycle.order_status_accepted(status)
                 fills.append({
                     "ticker": ticker,
                     "broker": row_broker,
@@ -23122,7 +23130,11 @@ class MarketAdvisorGUI(QMainWindow):
                             win_roi = net
                     except Exception:
                         pass
-                if fill.get("ok") and self._is_big_win_roi(win_roi):
+                if (
+                    fill.get("ok")
+                    and not _auto_cycle.order_status_is_failure(status)
+                    and self._is_big_win_roi(win_roi)
+                ):
                     gain_pct = float(roi) * 100.0 if roi is not None else float(win_roi) * 100.0
                     net_part = ""
                     try:

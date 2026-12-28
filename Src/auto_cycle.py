@@ -1397,15 +1397,38 @@ def etrade_bp_label(bp: float, *, environment: str, min_trade_dollars: float = 5
 # --- Portfolio cycle + monitor payload (gui.py extract wave 3) ---
 
 
+def order_status_is_failure(status: str) -> bool:
+    """
+    Case-insensitive hard failure. E*TRADE errors look like
+    'E*TRADE sell error: ... failed (400)' and 'Preview failed: ...' — neither
+    contains the capitalised token 'Fail', so a case-sensitive check treated
+    them as success.
+    """
+    low = str(status or "").lower()
+    if "fail" in low or "error" in low or "reject" in low:
+        return True
+    return False
+
+
+def order_status_is_skipped(status: str) -> bool:
+    return "skipped" in str(status or "").lower()
+
+
+def order_status_accepted(status: str) -> bool:
+    """Prior 'Fail not in and Skipped not in' meaning, now case-insensitive and error-aware.
+    A pending / working fill still counts as accepted (same as before)."""
+    return (not order_status_is_failure(status)) and (not order_status_is_skipped(status))
+
+
 def sell_status_should_backoff(status: str) -> bool:
     """
     True when a sell result should enter fail-backoff (suppress repeat attempts).
     Covers dust/min skips, overnight frac blocks, quote gaps, and API fails.
     """
     st = str(status or "")
-    if "Fail" in st:
+    if order_status_is_failure(st):
         return True
-    if "Skipped" not in st:
+    if not order_status_is_skipped(st):
         return False
     low = st.lower()
     if any(
@@ -1430,6 +1453,8 @@ def sell_status_should_backoff(status: str) -> bool:
             "soft-dead",
             "api gap",
             "pdt",
+            "disclosure unsigned",
+            "error 30",
         )
     ):
         return True
@@ -1476,6 +1501,10 @@ def buy_status_should_backoff(status: str) -> bool:
         "[2009]",
         "symbol invalid",
         "invalid symbol",
+        # E*TRADE error 30 — extended hours stay off until the disclosure is signed
+        "disclosure unsigned",
+        "error 30",
+        "extended hours disclosure",
     )
     return any(n in low for n in needles)
 

@@ -22,12 +22,17 @@ import math
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from typing import Any, Callable, Optional
 
 _TTL_SEC = 3600.0
 _STALE_OK_SEC = 24 * 3600.0
+_FETCH_TIMEOUT_SEC = 8.0
+_FETCH_HARD_SEC = 12.0
 _cache: dict = {}
 _lock = threading.Lock()
+_warm_lock = threading.Lock()
+_warm_inflight = False
 
 # Liquid majors only — small illiquid coins are where reversal lives but costs eat it.
 DIP_WATCH_UNIVERSE = (
@@ -57,12 +62,47 @@ def _num(settings: Optional[dict], key: str, default: float) -> float:
 
 
 def _default_fetch(symbol: str, period: str) -> list:
+    """Yahoo daily closes. Hard-capped so a hung request cannot stall a worker forever."""
     from scoring import _get_yf
 
-    df = _get_yf().Ticker(symbol).history(period=period, interval="1d")
-    if df is None or len(df) == 0:
-        return []
-    return [float(x) for x in df["Close"].dropna().tolist()]
+    def _pull():
+        df = _get_yf().Ticker(symbol).history(
+            period=period, interval="1d", timeout=_FETCH_TIMEOUT_SEC,
+        )
+        if df is None or len(df) == 0:
+            return []
+        return [float(x) for x in df["Close"].dropna().tolist()]
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = pool.submit(_pull)
+        try:
+            return fut.result(timeout=_FETCH_HARD_SEC)
+        except FuturesTimeout:
+            return []
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def warm_btc_cache_async() -> None:
+    """Refresh BTC daily bars on a daemon thread. Safe to call from the Qt UI thread."""
+    global _warm_inflight
+    with _warm_lock:
+        if _warm_inflight:
+            return
+        _warm_inflight = True
+
+    def _run():
+        global _warm_inflight
+        try:
+            trend_snapshot("BTC-USD")
+        except Exception:
+            pass
+        finally:
+            with _warm_lock:
+                _warm_inflight = False
+
+    threading.Thread(target=_run, name="ma-btc-daily-warm", daemon=True).start()
 
 
 def daily_closes(
