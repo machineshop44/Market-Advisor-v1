@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from typing import Any
 
@@ -69,6 +70,12 @@ _models_cache: dict[str, tuple[float, list[str]]] = {}
 _MODELS_CACHE_TTL = 300.0
 _last_gemini_model_used = ""
 _last_compat_model_used = ""
+# Per-thread record of cloud calls for the Ollama shadow comparison (None when off).
+_shadow_tls = threading.local()
+
+
+def _note_model_used(model: str) -> None:
+    _shadow_tls.model_used = model
 
 # Per-provider call budgets (override via settings caps)
 _ai_budgets: dict[str, dict[str, Any]] = {}
@@ -987,6 +994,7 @@ def _call_gemini(api_key: str, model: str, prompt: str, timeout: float = 45.0) -
                 data.get("candidates") or [{}]
             )[0].get("content", {}).get("parts") or []
             _last_gemini_model_used = m
+            _note_model_used(m)
             return str(parts[0].get("text") or "") if parts else ""
         except requests.HTTPError as e:
             last_err = e
@@ -1192,6 +1200,7 @@ def _call_openai_compatible_with_fallbacks(
                 provider=provider,
             )
             _last_compat_model_used = mid
+            _note_model_used(mid)
             return text
         except Exception as e:
             last_err = e
@@ -1445,6 +1454,31 @@ def _local_fallback_guard(out: dict, proposal: dict) -> dict:
 
 def _cloud_ask(provider, settings, proposal, context, research):
     """One provider call. (result, "") or (None, error). Empty error means no key."""
+    trace = getattr(_shadow_tls, "trace", None)
+    if trace is None:
+        return _cloud_ask_once(provider, settings, proposal, context, research)
+    _shadow_tls.model_used = ""
+    _shadow_tls.prompt = ""
+    started = time.monotonic()
+    result, err = _cloud_ask_once(provider, settings, proposal, context, research)
+    if result is not None or err:
+        try:
+            trace.append({
+                "provider": provider,
+                "model": _shadow_tls.model_used or _model(settings, provider=provider),
+                "verdict": (result or {}).get("verdict"),
+                "brief": (result or {}).get("brief") or "",
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "error": err or "",
+                "live_research": bool((result or {}).get("live_research")),
+                "prompt": _shadow_tls.prompt,
+            })
+        except Exception:
+            pass
+    return result, err
+
+
+def _cloud_ask_once(provider, settings, proposal, context, research):
     ok_budget, budget_why = _ai_budget_ok(settings, provider=provider)
     if not ok_budget:
         return None, budget_why
@@ -1458,6 +1492,8 @@ def _cloud_ask(provider, settings, proposal, context, research):
     prompt = _proposal_prompt(
         proposal, context, research=research, live_research=live_research,
     )
+    if getattr(_shadow_tls, "trace", None) is not None:
+        _shadow_tls.prompt = prompt
     try:
         raw = _call_provider(
             provider, key, model, prompt, live_research=live_research,
@@ -1534,6 +1570,42 @@ def analyze_proposal(
     settings: dict | None = None,
 ) -> dict:
     """Return {verdict, brief, detail, source, ok, retry_after_min, error?}."""
+    if not (settings or {}).get("ollama_shadow_enabled", False):
+        return _analyze_proposal_live(proposal, context, settings)
+    trace: list[dict] = []
+    _shadow_tls.trace = trace
+    started = time.time()
+    try:
+        out = _analyze_proposal_live(proposal, context, settings)
+    finally:
+        _shadow_tls.trace = None
+    if trace:
+        # Shadow only: hands a copy to a background worker and never alters `out`.
+        try:
+            import ollama_shadow
+
+            research = out.get("research") if isinstance(out, dict) else None
+            ollama_shadow.submit(
+                proposal=proposal,
+                cloud_result=out,
+                calls=trace,
+                settings=settings,
+                fallback_prompt=lambda: _proposal_prompt(
+                    proposal, context, research=research or {}, live_research=False,
+                ),
+                started_at=started,
+                is_crypto=_is_crypto_proposal(proposal),
+            )
+        except Exception:
+            pass
+    return out
+
+
+def _analyze_proposal_live(
+    proposal: dict,
+    context: dict | None = None,
+    settings: dict | None = None,
+) -> dict:
     if not ai_configured(settings):
         return local_analyze_proposal(proposal, context)
 

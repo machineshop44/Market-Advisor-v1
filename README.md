@@ -55,6 +55,17 @@ Failed logins lock out after **5** attempts (~15 minutes). Use **Clear lockouts*
 
 **Safer / Balanced / Aggressive** is the primary Settings control (fine-tunes under **Show Advanced…**). Discord (webhook + alerts) stays on the main Settings page. Top bar **HALT** disarms all brokers; Home shows E\*TRADE reauth banner, portfolio heat, **cluster heat**, protective-stop chip, and DD-pause vs $-loss chips. Skips/buys append to `decision_journal.jsonl`. **Journal → Reports** shows fill economics plus decision skip/buy rates and a lite posture replay (max_open clearance — not a full bar backtest). Companion shows reauth/DD and can **HALT ALL** when controls are on.
 
+## Ollama shadow comparison
+
+Optional and off by default. Cloud keeps making every live advisor decision; Ollama judges the same proposals in the background and only writes a log.
+
+1. Pull a model on the PC running Ollama, e.g. `ollama pull llama3.1:8b`.
+2. Settings → **Show Desk Advisor…**, pick a cloud provider as Preferred AI, tick **Shadow-compare Ollama**, set the URL (default `http://localhost:11434`) and model, then **Save Configuration**.
+3. Each cloud-judged proposal appends one row to `Src/ollama_shadow.jsonl` with both verdicts, models, latency and errors.
+4. After at least 4 hours, click **Score comparison**, or run `python Src/ollama_shadow.py --horizon 4h --days 7`. The report is also saved to `Src/ollama_shadow_report.txt`.
+
+An approve earns the forward return minus the broker's round-trip fee; skip and wait earn 0. The provider with the higher total net return wins.
+
 ## Safety
 
 - Keep this repo **private**
