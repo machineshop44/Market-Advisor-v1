@@ -6,6 +6,10 @@ Src/scoring_state.json
 Src/activity_log.txt
 Src/advisor_queue.json
 Src/advisor_decisions.jsonl
+Src/ollama_shadow.jsonl
+Src/ollama_shadow_outcomes.json
+Src/ollama_shadow_outcomes.json.tmp
+Src/ollama_shadow_report.txt
 Src/decision_journal.jsonl
 Src/consecutive_loss_streak.json
 Src/pdt_day_trades.json

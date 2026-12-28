@@ -365,6 +365,10 @@ def load_settings():
         "advisor_ai_max_per_day": 20,
         "advisor_ai_local_when_clear": True,
         "advisor_ai_xai_live_research": True,
+        "ollama_shadow_enabled": False,
+        "ollama_shadow_url": "http://localhost:11434",
+        "ollama_shadow_model": "llama3.1:8b",
+        "ollama_shadow_timeout_sec": 120,
         "desk_focus_mode": "auto",
         "desk_focus_broker": "",
         "focus_broker_scan_mult": 2.0,
@@ -7473,6 +7477,16 @@ class MarketAdvisorGUI(QMainWindow):
             self.settings["advisor_ai_xai_live_research"] = bool(
                 self.advisor_ai_xai_research_chk.isChecked()
             )
+        if hasattr(self, "ollama_shadow_chk"):
+            import ollama_shadow
+
+            self.settings["ollama_shadow_enabled"] = bool(self.ollama_shadow_chk.isChecked())
+            self.settings["ollama_shadow_url"] = ollama_shadow.normalize_url(
+                self.ollama_shadow_url_edit.text()
+            )
+            self.settings["ollama_shadow_model"] = (
+                self.ollama_shadow_model_edit.text().strip() or ollama_shadow.DEFAULT_MODEL
+            )
         # Clear legacy shared model override so it cannot poison Groq/OpenAI/etc.
         self.settings["advisor_ai_model"] = ""
         if hasattr(self, "advisor_ai_local_clear_chk"):
@@ -7605,6 +7619,38 @@ class MarketAdvisorGUI(QMainWindow):
             self._desk_snag_alert_keys = dw.current_snag_alert_keys(report)
         except Exception:
             pass
+
+    def _show_ollama_shadow_report(self):
+        import ollama_shadow
+
+        self.ollama_shadow_report_btn.setEnabled(False)
+
+        def work():
+            try:
+                return ollama_shadow.run_report()
+            except Exception as e:
+                return f"Could not score the comparison: {e}"
+
+        def done(text):
+            self.ollama_shadow_report_btn.setEnabled(True)
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Ollama vs cloud comparison")
+            dlg.resize(ui_px(760), ui_px(560))
+            lay = QVBoxLayout(dlg)
+            view = QTextEdit()
+            view.setReadOnly(True)
+            view.setLineWrapMode(QTextEdit.NoWrap)
+            from PyQt5.QtGui import QFont
+
+            view.setFont(QFont("Consolas"))
+            view.setPlainText(str(text or ""))
+            lay.addWidget(view)
+            buttons = QDialogButtonBox(QDialogButtonBox.Close)
+            buttons.rejected.connect(dlg.reject)
+            lay.addWidget(buttons)
+            dlg.exec_()
+
+        self.run_thread(work, done)
 
     def _test_advisor_ai_connection(self):
         import desk_advisor_ai as dai
@@ -12119,6 +12165,35 @@ class MarketAdvisorGUI(QMainWindow):
             "On: when the chain reaches xAI, Grok uses web_search + x_search plus our research pack."
         )
         ai_cloud_lay.addWidget(self.advisor_ai_xai_research_chk)
+
+        self.ollama_shadow_chk = QCheckBox(
+            "Shadow-compare Ollama on the same proposals (logs only, never trades)"
+        )
+        self.ollama_shadow_chk.setChecked(bool(self.settings.get("ollama_shadow_enabled", False)))
+        self.ollama_shadow_chk.setToolTip(
+            "Cloud keeps making every live decision. Ollama judges the same proposal in the "
+            "background and both verdicts are written to Src/ollama_shadow.jsonl."
+        )
+        ai_cloud_lay.addWidget(self.ollama_shadow_chk)
+        ollama_row = QHBoxLayout()
+        ollama_row.addWidget(QLabel("Ollama URL:"))
+        self.ollama_shadow_url_edit = QLineEdit(
+            str(self.settings.get("ollama_shadow_url") or "http://localhost:11434")
+        )
+        ollama_row.addWidget(self.ollama_shadow_url_edit, 1)
+        ollama_row.addWidget(QLabel("Model:"))
+        self.ollama_shadow_model_edit = QLineEdit(
+            str(self.settings.get("ollama_shadow_model") or "llama3.1:8b")
+        )
+        self.ollama_shadow_model_edit.setToolTip("A model already pulled with `ollama pull <model>`.")
+        ollama_row.addWidget(self.ollama_shadow_model_edit, 1)
+        self.ollama_shadow_report_btn = QPushButton("Score comparison")
+        self.ollama_shadow_report_btn.setToolTip(
+            "Score logged verdicts against 4h forward returns net of broker fees."
+        )
+        self.ollama_shadow_report_btn.clicked.connect(self._show_ollama_shadow_report)
+        ollama_row.addWidget(self.ollama_shadow_report_btn)
+        ai_cloud_lay.addLayout(ollama_row)
 
         advisor_outer.addWidget(self.advisor_ai_cloud_group)
 

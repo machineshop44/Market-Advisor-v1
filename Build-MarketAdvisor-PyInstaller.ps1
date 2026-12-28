@@ -107,6 +107,7 @@ $args = @(
     "--hidden-import", "desk_orchestration",
     "--hidden-import", "market_calendar",
     "--hidden-import", "shadow_book",
+    "--hidden-import", "ollama_shadow",
     "--hidden-import", "regime_daily",
     "--hidden-import", "trader_context",
     "--add-data", "$src\event_calendar.json;.",
