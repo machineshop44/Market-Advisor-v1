@@ -20,8 +20,8 @@ from PyQt5.QtWidgets import (QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBo
                              QDoubleSpinBox, QSpinBox, QTextEdit, QFileDialog, QDialog, QDialogButtonBox,
                              QFormLayout, QGroupBox, QProgressBar, QStackedWidget,
                              QRadioButton, QButtonGroup,
-                             QSystemTrayIcon, QMenu, QAction, QScrollArea, QSizePolicy)
-from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QSize
+                             QSystemTrayIcon, QMenu, QAction, QScrollArea, QSizePolicy, QLayout)
+from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QSize, QRect
 from PyQt5.QtGui import QPainter, QPen, QColor, QPalette, QPixmap, QPolygon, QIcon, QCursor
 import threading
 
@@ -693,6 +693,17 @@ UI_SCALE_MAX = 1.12
 # min window (760) still stacks gracefully.
 HOME_SPLIT_MIN_W = 840
 _UI_SCALE = 1.0
+
+# Default opening window. Tall enough on a 1080p desk to show Portfolio Heat.
+WINDOW_MIN_W, WINDOW_MIN_H = 760, 520
+WINDOW_DEFAULT_MAX_W, WINDOW_DEFAULT_MAX_H = 1400, 1000
+
+
+def default_window_size(avail_w, avail_h):
+    """Opening size for the available desktop, leaving room for window chrome."""
+    width = min(WINDOW_DEFAULT_MAX_W, int(avail_w) - 48)
+    height = min(WINDOW_DEFAULT_MAX_H, int(avail_h) - 64)
+    return max(WINDOW_MIN_W, width), max(WINDOW_MIN_H, height)
 
 
 def ui_scale():
@@ -1442,6 +1453,126 @@ class CompactScrollArea(QScrollArea):
         return QSize(480, 240)
 
 
+class FlowLayout(QLayout):
+    """Left-to-right row that wraps onto new lines instead of widening its parent.
+
+    Home scrolls vertically only, so a long single row of chips would push the
+    whole page past the right edge. Items keep their natural width and wrap.
+    """
+
+    def __init__(self, parent=None, h_spacing=8, v_spacing=4):
+        super().__init__(parent)
+        self._items = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def setSpacing(self, spacing):
+        self._h_spacing = int(spacing)
+        self.invalidate()
+
+    def spacing(self):
+        return self._h_spacing
+
+    def setVerticalSpacing(self, spacing):
+        self._v_spacing = int(spacing)
+        self.invalidate()
+
+    def addItem(self, item):
+        self._items.append(item)
+        self.invalidate()
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientations(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._arrange(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._arrange(rect, apply=True)
+
+    def sizeHint(self):
+        # One-line hint: QGroupBox derives its preferred height from this width.
+        sizes = [self._natural_size(it) for it in self._items if not it.isEmpty()]
+        m = self.contentsMargins()
+        width = sum(s.width() for s in sizes) + self._h_spacing * max(0, len(sizes) - 1)
+        height = max((s.height() for s in sizes), default=0)
+        return QSize(width + m.left() + m.right(), height + m.top() + m.bottom())
+
+    def minimumSize(self):
+        size = QSize(0, 0)
+        for item in self._items:
+            if not item.isEmpty():
+                size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    @staticmethod
+    def _natural_size(item):
+        hint = item.sizeHint()
+        w = item.widget()
+        if isinstance(w, QLabel) and w.wordWrap():
+            # Wrapped QLabels report a squarish hint; measure the one-line width.
+            w.ensurePolished()
+            key = (w.text(), w.styleSheet(), w.font().key())
+            cached = getattr(w, "_flow_natural", None)
+            if cached is None or cached[0] != key:
+                w.setWordWrap(False)
+                one_line = w.sizeHint()
+                w.setWordWrap(True)
+                cached = (key, one_line)
+                w._flow_natural = cached
+            return QSize(cached[1])
+        return hint
+
+    def _arrange(self, rect, apply):
+        m = self.contentsMargins()
+        area = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        avail = max(1, area.width())
+        rows, row, row_w = [], [], 0
+        for item in self._items:
+            if item.isEmpty():
+                continue
+            hint = self._natural_size(item)
+            iw = min(hint.width(), avail)
+            ih = hint.height()
+            if item.hasHeightForWidth():
+                ih = max(item.minimumSize().height(), item.heightForWidth(iw))
+            step = iw if not row else self._h_spacing + iw
+            if row and row_w + step > avail:
+                rows.append(row)
+                row, row_w, step = [], 0, iw
+            row.append((item, iw, ih))
+            row_w += step
+        if row:
+            rows.append(row)
+        y = area.y()
+        for i, row in enumerate(rows):
+            row_h = max(h for _it, _w, h in row)
+            x = area.x()
+            for item, iw, ih in row:
+                if apply:
+                    item.setGeometry(QRect(x, y + (row_h - ih) // 2, iw, ih))
+                x += iw + self._h_spacing
+            y += row_h + (self._v_spacing if i < len(rows) - 1 else 0)
+        return y - rect.y() + m.bottom()
+
+
 class WorkingSpinner(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1916,23 +2047,22 @@ class MarketAdvisorGUI(QMainWindow):
     def _fit_to_screen(self):
         """Open at a usable size that fits the available desktop; allow shrinking.
 
-        Typical default: 920–1200 × 600–780 (often 1200×780 on a 1080p desk).
+        Default: up to 1400×1000, shrunk to fit the available desktop.
         Fallback when no screen: 1120×720. Minimum: 760×520.
         """
         screen = QApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
             # Leave room for taskbar / window chrome
-            target_w = min(1200, max(920, avail.width() - 48))
-            target_h = min(780, max(600, avail.height() - 64))
+            target_w, target_h = default_window_size(avail.width(), avail.height())
             self.resize(target_w, target_h)
-            self.setMinimumSize(760, 520)
+            self.setMinimumSize(WINDOW_MIN_W, WINDOW_MIN_H)
             frame = self.frameGeometry()
             frame.moveCenter(avail.center())
             self.move(frame.topLeft())
         else:
             self.resize(1120, 720)
-            self.setMinimumSize(760, 520)
+            self.setMinimumSize(WINDOW_MIN_W, WINDOW_MIN_H)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1989,6 +2119,11 @@ class MarketAdvisorGUI(QMainWindow):
         if hasattr(self, "_home_layout"):
             self._home_layout.setContentsMargins(ui_px(18), ui_px(12), ui_px(18), ui_px(12))
             self._home_layout.setSpacing(ui_px(10))
+        for name in ("_home_chip_layout", "_home_advisor_btn_layout"):
+            flow = getattr(self, name, None)
+            if flow is not None:
+                flow.setSpacing(ui_px(8))
+                flow.setVerticalSpacing(ui_px(4))
         if hasattr(self, "_heat_card_layout"):
             self._heat_card_layout.setContentsMargins(ui_px(12), ui_px(6), ui_px(12), ui_px(6))
             self._heat_card_layout.setSpacing(ui_px(2))
@@ -2018,12 +2153,15 @@ class MarketAdvisorGUI(QMainWindow):
         if hasattr(self, "_rh_card_layout"):
             self._rh_card_layout.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(10))
             self._rh_card_layout.setSpacing(ui_px(20))
+            self._rh_card_layout.setVerticalSpacing(ui_px(4))
         if hasattr(self, "_cb_card_layout"):
             self._cb_card_layout.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(10))
             self._cb_card_layout.setSpacing(ui_px(20))
+            self._cb_card_layout.setVerticalSpacing(ui_px(4))
         if hasattr(self, "_et_card_layout"):
             self._et_card_layout.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(10))
             self._et_card_layout.setSpacing(ui_px(20))
+            self._et_card_layout.setVerticalSpacing(ui_px(4))
         if hasattr(self, "recent_trades_table"):
             self.recent_trades_table.setMinimumHeight(ui_px(140))
             polish_trades_header(self.recent_trades_table)
@@ -8729,7 +8867,7 @@ class MarketAdvisorGUI(QMainWindow):
 
     def _update_home_wide_layout(self):
         """
-        Responsive Home for default launch size (~920–1200×600–780) up to maximized.
+        Responsive Home for the default launch size up to maximized.
         Split from HOME_SPLIT_MIN_W; only very narrow windows stack.
         """
         w = self.width()
@@ -8882,6 +9020,7 @@ class MarketAdvisorGUI(QMainWindow):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._home_scroll = scroll
 
         inner = QWidget()
         layout = QVBoxLayout(inner)
@@ -8892,6 +9031,7 @@ class MarketAdvisorGUI(QMainWindow):
         title = QLabel("Master Portfolio")
         title.setObjectName("homeTitle")
         title.setAlignment(Qt.AlignCenter)
+        title.setWordWrap(True)
         title.setStyleSheet(
             f"font-size: {ui_px(18)}px; font-weight: 600; "
             f"margin: {ui_px(2)}px 0 {ui_px(4)}px 0;"
@@ -9000,17 +9140,16 @@ class MarketAdvisorGUI(QMainWindow):
         def _pack_broker_metrics(hbox, labels):
             """Keep portfolio / BP / P&L grouped — don't fling them to opposite edges on wide windows."""
             for lbl in labels:
-                lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Minimum)
+                lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
                 lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
                 lbl.setMinimumHeight(ui_px(20))
+                lbl.setWordWrap(True)
                 hbox.addWidget(lbl)
-            hbox.addStretch(1)
 
         self.rh_card = QGroupBox("Robinhood · Equities & Crypto")
         self.rh_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        rh_layout = QHBoxLayout()
+        rh_layout = FlowLayout(h_spacing=ui_px(20), v_spacing=ui_px(4))
         rh_layout.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(10))
-        rh_layout.setSpacing(ui_px(20))
         self._rh_card_layout = rh_layout
         
         self.home_rh_val_lbl = QLabel("Portfolio: $0.00")
@@ -9040,9 +9179,8 @@ class MarketAdvisorGUI(QMainWindow):
 
         self.cb_card = QGroupBox("Coinbase Advanced · Crypto")
         self.cb_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        cb_layout = QHBoxLayout()
+        cb_layout = FlowLayout(h_spacing=ui_px(20), v_spacing=ui_px(4))
         cb_layout.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(10))
-        cb_layout.setSpacing(ui_px(20))
         self._cb_card_layout = cb_layout
         
         self.home_cb_val_lbl = QLabel("Portfolio: $0.00")
@@ -9073,9 +9211,8 @@ class MarketAdvisorGUI(QMainWindow):
 
         self.et_card = QGroupBox("E*TRADE · Equities & ETFs")
         self.et_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        et_layout = QHBoxLayout()
+        et_layout = FlowLayout(h_spacing=ui_px(20), v_spacing=ui_px(4))
         et_layout.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(10))
-        et_layout.setSpacing(ui_px(20))
         self._et_card_layout = et_layout
 
         self.home_et_val_lbl = QLabel("Portfolio: $0.00")
@@ -9158,7 +9295,7 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_heat_lbl.setStyleSheet(f"font-size: {ui_px(12)}px;")
         self.home_session_strip = QLabel("Equities: — | Crypto: — | Sleeve: —")
         self.home_session_strip.setObjectName("homeSessionStrip")
-        self.home_session_strip.setWordWrap(False)
+        self.home_session_strip.setWordWrap(True)
         tc_strip = theme_colors(self.dark_mode)
         self.home_session_strip.setStyleSheet(
             f"font-size: {ui_px(13)}px; font-weight: 700; color: {tc_strip['text']}; "
@@ -9167,8 +9304,9 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_session_strip.setToolTip(
             "Swing session strip — equities session · crypto regime · free sleeve BP."
         )
-        chip_row = QHBoxLayout()
-        chip_row.setSpacing(ui_px(8))
+        # Wraps: one long chip row used to widen the whole Home page off-screen
+        chip_row = FlowLayout(h_spacing=ui_px(8), v_spacing=ui_px(4))
+        self._home_chip_layout = chip_row
         self.home_dd_chip = QLabel("DD: ok")
         self.home_loss_chip = QLabel("$-loss: ok")
         self.home_regime_chip = QLabel("Regime: —")
@@ -9191,6 +9329,7 @@ class MarketAdvisorGUI(QMainWindow):
             chip.setStyleSheet(
                 f"font-size: {ui_px(11)}px; font-weight: 600; padding: {ui_px(2)}px {ui_px(8)}px;"
             )
+            chip.setWordWrap(True)
             chip_row.addWidget(chip)
         self.home_ach_chip.setToolTip(
             "Weekend/holiday ACH coaching — paused while equity buys are gated."
@@ -9212,8 +9351,8 @@ class MarketAdvisorGUI(QMainWindow):
             lambda: self._maybe_repair_protective_stops(force=True)
         )
         chip_row.addWidget(self.home_repair_stops_btn)
-        chip_row.addStretch(1)
         self.home_session_meter_lbl = QLabel("Session risk: —")
+        self.home_session_meter_lbl.setWordWrap(True)
         self.home_session_meter_lbl.setStyleSheet(f"font-size: {ui_px(11)}px;")
         chip_row.addWidget(self.home_session_meter_lbl)
         self.home_locked_chip.setToolTip(
@@ -9295,7 +9434,8 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_advisor_lbl = QLabel("Ask-before-apply OFF — auto buys fire immediately.")
         self.home_advisor_lbl.setWordWrap(True)
         self.home_advisor_lbl.setStyleSheet(f"font-size: {ui_px(11)}px;")
-        adv_btn_row = QHBoxLayout()
+        adv_btn_row = FlowLayout(h_spacing=ui_px(8), v_spacing=ui_px(4))
+        self._home_advisor_btn_layout = adv_btn_row
         self.home_advisor_approve_btn = QPushButton("Override: approve top")
         self.home_advisor_approve_btn.setToolTip(
             "Override queue — execute the oldest pending proposal now (live). "
@@ -9309,7 +9449,6 @@ class MarketAdvisorGUI(QMainWindow):
         self.home_advisor_reject_btn.clicked.connect(self._advisor_reject_all)
         adv_btn_row.addWidget(self.home_advisor_approve_btn)
         adv_btn_row.addWidget(self.home_advisor_reject_btn)
-        adv_btn_row.addStretch(1)
         adv_lay.addWidget(self.home_advisor_lbl)
         adv_lay.addLayout(adv_btn_row)
         self.home_advisor_card.setLayout(adv_lay)
@@ -9381,8 +9520,8 @@ class MarketAdvisorGUI(QMainWindow):
             "Orders Market Advisor submitted that have not filled yet, plus the protective "
             "stops it tracks at each broker. Orders placed in the broker app are not listed."
         )
-        blot_bar.addWidget(blot_hdr)
-        blot_bar.addStretch()
+        blot_hdr.setWordWrap(True)
+        blot_bar.addWidget(blot_hdr, 1)
         blot_refresh = QPushButton("Refresh")
         blot_refresh.clicked.connect(self.refresh_blotter)
         blot_bar.addWidget(blot_refresh)
