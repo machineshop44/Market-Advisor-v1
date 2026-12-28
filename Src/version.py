@@ -14,7 +14,7 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.13"
+__version__ = "1.46.14"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
@@ -26,7 +26,8 @@ VERSION_NOTE = (
     "rotation never looser than entry, futile crypto scan throttled, slots capped by free BP; "
     "sell errors count as failures, no BIG WIN on a failed sell, E*TRADE error 30 waits for "
     "REGULAR, crypto throttle stays cache-only on the UI thread; "
-    "calmer dark and light surfaces, version still shown in the title and Settings."
+    "calmer dark and light surfaces, version still shown in the title and Settings; "
+    "Home chips and broker rows wrap so Home fits the opening window."
 )
 
 
