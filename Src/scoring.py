@@ -1184,7 +1184,9 @@ def _crypto_max_score_fee_blocked(broker_id, settings=None, *, equity=None) -> b
             mult = 1.5
         if mult > 1.0:
             need *= mult
-    rmult, _rtag = realized_crypto_edge_mult(broker_id, s)
+    # UI-thread path: never open the journal here. A cold cache means multiplier 1.0
+    # until a worker scan fills it.
+    rmult, _rtag = realized_crypto_edge_mult(broker_id, s, cache_only=True)
     if rmult > 1.0:
         need *= rmult
     edge = estimated_signal_edge_pct(100.0, is_crypto=True, settings=s)
@@ -1241,7 +1243,7 @@ def crypto_scan_futile(broker_id, settings=None, *, equity=None, now=None, cache
 _realized_edge_cache: dict = {}
 
 
-def realized_crypto_edge_mult(broker_id, settings=None, *, rows=None, now=None) -> tuple[float, str]:
+def realized_crypto_edge_mult(broker_id, settings=None, *, rows=None, now=None, cache_only=False) -> tuple[float, str]:
     """
     Fee-gate multiplier from this broker's last 7 days of closed crypto trades.
     The score→edge map credits a 98 with ~5.8% edge; CB/RH crypto exits 10/2–10/6 were
@@ -1257,6 +1259,8 @@ def realized_crypto_edge_mult(broker_id, settings=None, *, rows=None, now=None) 
         hit = _realized_edge_cache.get(bid)
         if hit and ts - hit[0] < 600:
             return hit[1], hit[2]
+        if cache_only:
+            return 1.0, ""
         try:
             import journal as _j
             rows = _j.read_since_days(7)

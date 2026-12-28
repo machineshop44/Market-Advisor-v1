@@ -672,15 +672,16 @@ class FactorMeterRow(QWidget):
             self._style_bar(key, v)
 
 
-# Brand-aligned UI tokens (splash green #0D3B2E → teal accent, softer radii)
+# Brand-aligned UI tokens. 1.46.13: calmer Apple-like surfaces; teal accent stays
+# so profit/loss colors keep their trading meaning.
 UI_ACCENT = "#1F8A70"
 UI_ACCENT_HOVER = "#26A69A"
 UI_SUCCESS = "#2E7D32"
 UI_DANGER = "#C62828"
-UI_RADIUS_BTN = 9
-UI_RADIUS_CARD = 12
-UI_RADIUS_INPUT = 8
-UI_RADIUS_FRAME = 10
+UI_RADIUS_BTN = 10
+UI_RADIUS_CARD = 14
+UI_RADIUS_INPUT = 10
+UI_RADIUS_FRAME = 12
 UI_ROW_HEIGHT = 34
 
 # Design baseline ≈ default fitted window; fonts/padding scale from this.
@@ -727,8 +728,8 @@ def factor_meter_bar_style(dark_mode, *, value=50):
         chunk = "#FFB300" if dark_mode else "#F9A825"
     else:
         chunk = "#E57373" if dark_mode else "#C62828"
-    track = "#1A2E28" if dark_mode else "#E8ECEA"
-    border = "#2A2F3A" if dark_mode else "#C5CAD3"
+    track = "#2C2C2E" if dark_mode else "#E8E8ED"
+    border = "#48484A" if dark_mode else "#D2D2D7"
     return (
         f"QProgressBar {{ border: 1px solid {border}; border-radius: {ui_px(3)}px; "
         f"background-color: {track}; }}"
@@ -833,18 +834,18 @@ def theme_colors(dark_mode):
             "success": "#00E676",
             "danger": "#FF5252",
             "warn": "#FFB300",
-            "muted": "#9AA0A6",
-            "text": "#E8EAED",
-            "neutral": "#B0B0B0",
+            "muted": "#98989D",
+            "text": "#F5F5F7",
+            "neutral": "#AEAEB2",
         }
     return {
         "accent": "#0F6B56",
         "success": "#1B5E20",
         "danger": "#B71C1C",
         "warn": "#E65100",
-        "muted": "#3C4043",
-        "text": "#1A1A1A",
-        "neutral": "#424242",
+        "muted": "#6E6E73",
+        "text": "#1D1D1F",
+        "neutral": "#3A3A3C",
     }
 
 
@@ -8804,11 +8805,11 @@ class MarketAdvisorGUI(QMainWindow):
     def _style_home_cards(self):
         """Theme-aware Home card surfaces (also re-run on dark/light toggle)."""
         if self.dark_mode:
-            panel, line, mute = "#1A1D24", "#2A2F3A", "#9AA0A6"
-            title_fg = "#E8EAED"
+            panel, line, mute = "#2C2C2E", "#3A3A3C", "#98989D"
+            title_fg = "#F5F5F7"
         else:
-            panel, line, mute = "#FFFFFF", "#C5CAD3", "#3C4043"
-            title_fg = "#1A1A1A"
+            panel, line, mute = "#FFFFFF", "#D2D2D7", "#6E6E73"
+            title_fg = "#1D1D1F"
         tc = theme_colors(self.dark_mode)
         # Compact padding — Net Worth shares a row with brokers on wide screens
         master = (
@@ -12880,7 +12881,7 @@ class MarketAdvisorGUI(QMainWindow):
         ver_lbl.setWordWrap(True)
         ver_lbl.setToolTip(VERSION_NOTE or "")
         ver_lbl.setStyleSheet(
-            f"color: #6B7280; font-size: {ui_px(12)}px; margin-top: {ui_px(18)}px;"
+            f"color: {theme_colors(self.dark_mode)['muted']}; font-size: {ui_px(12)}px; margin-top: {ui_px(18)}px;"
         )
         layout.addWidget(ver_lbl)
 
@@ -25931,80 +25932,80 @@ class MarketAdvisorGUI(QMainWindow):
         accent = theme_colors(self.dark_mode)["accent"]
         if self.dark_mode:
             qss = f"""
-                QMainWindow, QWidget {{ background-color: #0F1115; color: #E8EAED; }}
+                QMainWindow, QWidget {{ background-color: #1C1C1E; color: #F5F5F7; font-family: "Segoe UI"; }}
                 QLabel {{ background-color: transparent; }}
                 QFrame {{ background-color: transparent; }}
                 QFrame#topBar {{
                     background-color: transparent;
                     border: none;
-                    border-bottom: 1px solid #2A2F3A;
+                    border-bottom: 1px solid #48484A;
                     border-radius: 0;
                 }}
                 QFrame#autoTraderBanner {{
-                    background-color: transparent; border: 1px solid #2A2F3A;
+                    background-color: transparent; border: 1px solid #48484A;
                     border-radius: {ui_px(UI_RADIUS_FRAME)}px;
                 }}
                 QTabWidget::pane {{
-                    border: 1px solid #2A2F3A; background-color: #0F1115;
+                    border: 1px solid #48484A; background-color: #1C1C1E;
                     border-radius: {ui_px(UI_RADIUS_INPUT)}px; top: -1px;
                 }}
                 QTabBar::tab {{
-                    background-color: #151820; color: #9AA0A6;
+                    background-color: #242426; color: #98989D;
                     padding: {ui_px(9)}px {ui_px(18)}px; margin-right: {ui_px(3)}px;
-                    border: 1px solid #2A2F3A; border-bottom: none;
+                    border: 1px solid #48484A; border-bottom: none;
                     border-top-left-radius: {ui_px(8)}px; border-top-right-radius: {ui_px(8)}px;
                     min-width: {ui_px(88)}px;
                 }}
                 QTabBar::tab:selected {{
-                    background-color: #1A1D24; color: #FFFFFF; font-weight: 600;
+                    background-color: #2C2C2E; color: #FFFFFF; font-weight: 600;
                     border-bottom: 2px solid {accent};
                 }}
-                QTabBar::tab:hover:!selected {{ background-color: #1C2129; color: #E8EAED; }}
+                QTabBar::tab:hover:!selected {{ background-color: #3A3A3C; color: #F5F5F7; }}
                 QTableWidget {{
-                    background-color: #1A1D24; color: #E8EAED; gridline-color: #2A2F3A;
-                    border: 1px solid #2A2F3A; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
-                    alternate-background-color: #151820; outline: 0;
+                    background-color: #2C2C2E; color: #F5F5F7; gridline-color: #48484A;
+                    border: 1px solid #48484A; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
+                    alternate-background-color: #242426; outline: 0;
                 }}
                 QHeaderView::section {{
-                    background-color: #22262E; color: #9AA0A6; padding: {ui_px(8)}px {ui_px(6)}px;
-                    border: none; border-bottom: 1px solid #2A2F3A;
+                    background-color: #3A3A3C; color: #98989D; padding: {ui_px(8)}px {ui_px(6)}px;
+                    border: none; border-bottom: 1px solid #48484A;
                     font-weight: 600; font-size: {ui_px(11)}px;
                 }}
-                QTableCornerButton::section {{ background-color: #22262E; border: none; }}
+                QTableCornerButton::section {{ background-color: #3A3A3C; border: none; }}
                 QPushButton {{
-                    background-color: #22262E; color: #E8EAED;
-                    border: 1px solid #2A2F3A; border-radius: {ui_px(UI_RADIUS_BTN)}px;
+                    background-color: #3A3A3C; color: #F5F5F7;
+                    border: 1px solid #48484A; border-radius: {ui_px(UI_RADIUS_BTN)}px;
                     padding: {ui_px(7)}px {ui_px(14)}px;
                 }}
-                QPushButton:hover {{ background-color: #2A303A; border-color: #3A4150; }}
-                QPushButton:pressed {{ background-color: #1A1D24; }}
+                QPushButton:hover {{ background-color: #545456; border-color: #636366; }}
+                QPushButton:pressed {{ background-color: #2C2C2E; }}
                 QLineEdit, QTextEdit {{
-                    background-color: #1A1D24; color: #E8EAED;
-                    border: 1px solid #2A2F3A; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
+                    background-color: #2C2C2E; color: #F5F5F7;
+                    border: 1px solid #48484A; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
                     padding: {ui_px(5)}px {ui_px(8)}px;
                     selection-background-color: {accent}; selection-color: #FFFFFF;
                 }}
                 QDoubleSpinBox, QSpinBox {{
-                    background-color: #1A1D24; color: #E8EAED;
-                    border: 1px solid #2A2F3A; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
+                    background-color: #2C2C2E; color: #F5F5F7;
+                    border: 1px solid #48484A; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
                     padding: {ui_px(5)}px {ui_px(28)}px {ui_px(5)}px {ui_px(8)}px;
                     selection-background-color: {accent}; selection-color: #FFFFFF;
                 }}
                 QDoubleSpinBox::up-button, QSpinBox::up-button {{
                     subcontrol-origin: border; subcontrol-position: top right;
-                    width: {ui_px(22)}px; border-left: 1px solid #2A2F3A;
-                    background-color: #22262E;
+                    width: {ui_px(22)}px; border-left: 1px solid #48484A;
+                    background-color: #3A3A3C;
                     border-top-right-radius: {ui_px(UI_RADIUS_INPUT)}px;
                 }}
                 QDoubleSpinBox::down-button, QSpinBox::down-button {{
                     subcontrol-origin: border; subcontrol-position: bottom right;
-                    width: {ui_px(22)}px; border-left: 1px solid #2A2F3A;
-                    background-color: #22262E;
+                    width: {ui_px(22)}px; border-left: 1px solid #48484A;
+                    background-color: #3A3A3C;
                     border-bottom-right-radius: {ui_px(UI_RADIUS_INPUT)}px;
                 }}
                 QDoubleSpinBox::up-button:hover, QSpinBox::up-button:hover,
                 QDoubleSpinBox::down-button:hover, QSpinBox::down-button:hover {{
-                    background-color: #2A303A;
+                    background-color: #545456;
                 }}
                 QDoubleSpinBox::up-arrow, QSpinBox::up-arrow {{
                     image: url("{spin_up}"); width: {ui_px(10)}px; height: {ui_px(6)}px;
@@ -26013,15 +26014,15 @@ class MarketAdvisorGUI(QMainWindow):
                     image: url("{spin_down}"); width: {ui_px(10)}px; height: {ui_px(6)}px;
                 }}
                 QComboBox {{
-                    background-color: #1A1D24; color: #E8EAED;
-                    border: 1px solid #2A2F3A; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
+                    background-color: #2C2C2E; color: #F5F5F7;
+                    border: 1px solid #48484A; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
                     padding: {ui_px(5)}px {ui_px(28)}px {ui_px(5)}px {ui_px(10)}px; font-weight: 600; min-height: {ui_px(24)}px;
                 }}
                 QComboBox:hover {{ border: 1px solid {UI_ACCENT_HOVER}; }}
                 QComboBox::drop-down {{
                     subcontrol-origin: padding; subcontrol-position: top right;
-                    width: {ui_px(26)}px; border-left: 1px solid #2A2F3A;
-                    background-color: #22262E;
+                    width: {ui_px(26)}px; border-left: 1px solid #48484A;
+                    background-color: #3A3A3C;
                     border-top-right-radius: {ui_px(UI_RADIUS_INPUT)}px;
                     border-bottom-right-radius: {ui_px(UI_RADIUS_INPUT)}px;
                 }}
@@ -26029,127 +26030,127 @@ class MarketAdvisorGUI(QMainWindow):
                     image: url("{arrow}"); width: {ui_px(12)}px; height: {ui_px(8)}px;
                 }}
                 QComboBox QAbstractItemView {{
-                    background-color: #1A1D24; color: #E8EAED;
-                    border: 1px solid #2A2F3A;
+                    background-color: #2C2C2E; color: #F5F5F7;
+                    border: 1px solid #48484A;
                     selection-background-color: {accent}; selection-color: #FFFFFF;
                     outline: 0; border-radius: {ui_px(6)}px;
                 }}
                 QComboBox QAbstractItemView::item {{
-                    background-color: #1A1D24; color: #E8EAED;
+                    background-color: #2C2C2E; color: #F5F5F7;
                     min-height: {ui_px(28)}px; padding: {ui_px(4)}px {ui_px(8)}px;
                 }}
                 QComboBox QAbstractItemView::item:selected {{
                     background-color: {accent}; color: #FFFFFF;
                 }}
                 QComboBox QAbstractItemView::item:hover {{
-                    background-color: #22262E; color: #E8EAED;
+                    background-color: #3A3A3C; color: #F5F5F7;
                 }}
                 QGroupBox {{
-                    border: 1px solid #2A2F3A; border-radius: {ui_px(UI_RADIUS_CARD)}px;
-                    margin-top: {ui_px(12)}px; font-weight: 600; background-color: #1A1D24;
+                    border: 1px solid #48484A; border-radius: {ui_px(UI_RADIUS_CARD)}px;
+                    margin-top: {ui_px(12)}px; font-weight: 600; background-color: #2C2C2E;
                     padding-top: {ui_px(6)}px;
                 }}
                 QGroupBox::title {{ subcontrol-origin: margin; left: {ui_px(12)}px; padding: 0 {ui_px(4)}px; }}
                 QStatusBar {{
-                    color: #E8EAED; font-size: {ui_px(14)}px; min-height: {ui_px(28)}px;
+                    color: #F5F5F7; font-size: {ui_px(14)}px; min-height: {ui_px(28)}px;
                     padding: {ui_px(2)}px {ui_px(4)}px;
                 }}
                 QCheckBox {{
-                    spacing: {ui_px(8)}px; color: #E8EAED;
+                    spacing: {ui_px(8)}px; color: #F5F5F7;
                 }}
                 QCheckBox::indicator {{
                     width: {ui_px(16)}px; height: {ui_px(16)}px;
-                    border: 1px solid #9AA0A6; border-radius: {ui_px(3)}px;
-                    background-color: #1A1D24;
+                    border: 1px solid #98989D; border-radius: {ui_px(3)}px;
+                    background-color: #2C2C2E;
                 }}
-                QCheckBox::indicator:hover {{ border-color: #E8EAED; }}
+                QCheckBox::indicator:hover {{ border-color: #F5F5F7; }}
                 QCheckBox::indicator:checked {{
                     background-color: {accent}; border-color: {accent};
                 }}
                 QScrollBar:vertical {{
-                    background: #0F1115; width: {ui_px(10)}px; margin: 0; border: none;
+                    background: #1C1C1E; width: {ui_px(10)}px; margin: 0; border: none;
                 }}
                 QScrollBar::handle:vertical {{
-                    background: #2A2F3A; border-radius: {ui_px(5)}px; min-height: {ui_px(24)}px;
+                    background: #48484A; border-radius: {ui_px(5)}px; min-height: {ui_px(24)}px;
                 }}
                 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
             """
         else:
             qss = f"""
-                QMainWindow, QWidget {{ background-color: #F7F8FA; color: #1A1A1A; }}
-                QLabel {{ background-color: transparent; color: #1A1A1A; }}
+                QMainWindow, QWidget {{ background-color: #F5F5F7; color: #1D1D1F; font-family: "Segoe UI"; }}
+                QLabel {{ background-color: transparent; color: #1D1D1F; }}
                 QFrame {{ background-color: transparent; }}
                 QFrame#topBar {{
                     background-color: transparent;
                     border: none;
-                    border-bottom: 1px solid #C5CAD3;
+                    border-bottom: 1px solid #D2D2D7;
                     border-radius: 0;
                 }}
                 QFrame#autoTraderBanner {{
-                    background-color: transparent; border: 1px solid #C5CAD3;
+                    background-color: transparent; border: 1px solid #D2D2D7;
                     border-radius: {ui_px(UI_RADIUS_FRAME)}px;
                 }}
                 QTabWidget::pane {{
-                    border: 1px solid #C5CAD3; background-color: #FFFFFF;
+                    border: 1px solid #D2D2D7; background-color: #FFFFFF;
                     border-radius: {ui_px(UI_RADIUS_INPUT)}px; top: -1px;
                 }}
                 QTabBar::tab {{
-                    background-color: #E8EAED; color: #3C4043;
+                    background-color: #E8E8ED; color: #6E6E73;
                     padding: {ui_px(9)}px {ui_px(18)}px; margin-right: {ui_px(3)}px;
-                    border: 1px solid #C5CAD3; border-bottom: none;
+                    border: 1px solid #D2D2D7; border-bottom: none;
                     border-top-left-radius: {ui_px(8)}px; border-top-right-radius: {ui_px(8)}px;
                     min-width: {ui_px(88)}px;
                 }}
                 QTabBar::tab:selected {{
-                    background-color: #FFFFFF; color: #1A1A1A; font-weight: 600;
+                    background-color: #FFFFFF; color: #1D1D1F; font-weight: 600;
                     border-bottom: 2px solid {accent};
                 }}
-                QTabBar::tab:hover:!selected {{ background-color: #F0F2F5; color: #1A1A1A; }}
+                QTabBar::tab:hover:!selected {{ background-color: #EBEBF0; color: #1D1D1F; }}
                 QTableWidget {{
-                    background-color: #FFFFFF; color: #1A1A1A; gridline-color: #E8EAED;
-                    border: 1px solid #C5CAD3; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
-                    alternate-background-color: #F7F8FA; outline: 0;
+                    background-color: #FFFFFF; color: #1D1D1F; gridline-color: #E8E8ED;
+                    border: 1px solid #D2D2D7; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
+                    alternate-background-color: #F5F5F7; outline: 0;
                 }}
                 QHeaderView::section {{
-                    background-color: #EEF0F3; color: #3C4043; padding: {ui_px(8)}px {ui_px(6)}px;
-                    border: none; border-bottom: 1px solid #C5CAD3;
+                    background-color: #E8E8ED; color: #6E6E73; padding: {ui_px(8)}px {ui_px(6)}px;
+                    border: none; border-bottom: 1px solid #D2D2D7;
                     font-weight: 600; font-size: {ui_px(12)}px;
                 }}
-                QTableCornerButton::section {{ background-color: #EEF0F3; border: none; }}
+                QTableCornerButton::section {{ background-color: #E8E8ED; border: none; }}
                 QPushButton {{
-                    background-color: #FFFFFF; color: #1A1A1A;
-                    border: 1px solid #C5CAD3; border-radius: {ui_px(UI_RADIUS_BTN)}px;
+                    background-color: #FFFFFF; color: #1D1D1F;
+                    border: 1px solid #D2D2D7; border-radius: {ui_px(UI_RADIUS_BTN)}px;
                     padding: {ui_px(7)}px {ui_px(14)}px;
                 }}
-                QPushButton:hover {{ background-color: #F0F2F5; border-color: #9AA0A6; }}
-                QPushButton:pressed {{ background-color: #E8EAED; }}
+                QPushButton:hover {{ background-color: #EBEBF0; border-color: #AEAEB2; }}
+                QPushButton:pressed {{ background-color: #E8E8ED; }}
                 QLineEdit, QTextEdit {{
-                    background-color: #FFFFFF; color: #1A1A1A;
-                    border: 1px solid #C5CAD3; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
+                    background-color: #FFFFFF; color: #1D1D1F;
+                    border: 1px solid #D2D2D7; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
                     padding: {ui_px(5)}px {ui_px(8)}px;
                     selection-background-color: {accent}; selection-color: #FFFFFF;
                 }}
                 QDoubleSpinBox, QSpinBox {{
-                    background-color: #FFFFFF; color: #1A1A1A;
-                    border: 1px solid #C5CAD3; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
+                    background-color: #FFFFFF; color: #1D1D1F;
+                    border: 1px solid #D2D2D7; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
                     padding: {ui_px(5)}px {ui_px(28)}px {ui_px(5)}px {ui_px(8)}px;
                     selection-background-color: {accent}; selection-color: #FFFFFF;
                 }}
                 QDoubleSpinBox::up-button, QSpinBox::up-button {{
                     subcontrol-origin: border; subcontrol-position: top right;
-                    width: {ui_px(22)}px; border-left: 1px solid #C5CAD3;
-                    background-color: #F0F2F5;
+                    width: {ui_px(22)}px; border-left: 1px solid #D2D2D7;
+                    background-color: #EBEBF0;
                     border-top-right-radius: {ui_px(UI_RADIUS_INPUT)}px;
                 }}
                 QDoubleSpinBox::down-button, QSpinBox::down-button {{
                     subcontrol-origin: border; subcontrol-position: bottom right;
-                    width: {ui_px(22)}px; border-left: 1px solid #C5CAD3;
-                    background-color: #F0F2F5;
+                    width: {ui_px(22)}px; border-left: 1px solid #D2D2D7;
+                    background-color: #EBEBF0;
                     border-bottom-right-radius: {ui_px(UI_RADIUS_INPUT)}px;
                 }}
                 QDoubleSpinBox::up-button:hover, QSpinBox::up-button:hover,
                 QDoubleSpinBox::down-button:hover, QSpinBox::down-button:hover {{
-                    background-color: #E8EAED;
+                    background-color: #E8E8ED;
                 }}
                 QDoubleSpinBox::up-arrow, QSpinBox::up-arrow {{
                     image: url("{spin_up}"); width: {ui_px(10)}px; height: {ui_px(6)}px;
@@ -26158,15 +26159,15 @@ class MarketAdvisorGUI(QMainWindow):
                     image: url("{spin_down}"); width: {ui_px(10)}px; height: {ui_px(6)}px;
                 }}
                 QComboBox {{
-                    background-color: #FFFFFF; color: #1A1A1A;
-                    border: 1px solid #C5CAD3; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
+                    background-color: #FFFFFF; color: #1D1D1F;
+                    border: 1px solid #D2D2D7; border-radius: {ui_px(UI_RADIUS_INPUT)}px;
                     padding: {ui_px(5)}px {ui_px(28)}px {ui_px(5)}px {ui_px(10)}px; font-weight: 600; min-height: {ui_px(24)}px;
                 }}
                 QComboBox:hover {{ border: 1px solid {accent}; }}
                 QComboBox::drop-down {{
                     subcontrol-origin: padding; subcontrol-position: top right;
-                    width: {ui_px(26)}px; border-left: 1px solid #C5CAD3;
-                    background-color: #F0F2F5;
+                    width: {ui_px(26)}px; border-left: 1px solid #D2D2D7;
+                    background-color: #EBEBF0;
                     border-top-right-radius: {ui_px(UI_RADIUS_INPUT)}px;
                     border-bottom-right-radius: {ui_px(UI_RADIUS_INPUT)}px;
                 }}
@@ -26174,34 +26175,34 @@ class MarketAdvisorGUI(QMainWindow):
                     image: url("{arrow}"); width: {ui_px(12)}px; height: {ui_px(8)}px;
                 }}
                 QComboBox QAbstractItemView {{
-                    background-color: #FFFFFF; color: #1A1A1A;
-                    border: 1px solid #C5CAD3;
+                    background-color: #FFFFFF; color: #1D1D1F;
+                    border: 1px solid #D2D2D7;
                     selection-background-color: {accent}; selection-color: #FFFFFF;
                     outline: 0; border-radius: {ui_px(6)}px;
                 }}
                 QComboBox QAbstractItemView::item {{
-                    background-color: #FFFFFF; color: #1A1A1A;
+                    background-color: #FFFFFF; color: #1D1D1F;
                     min-height: {ui_px(28)}px; padding: {ui_px(4)}px {ui_px(8)}px;
                 }}
                 QComboBox QAbstractItemView::item:selected {{
                     background-color: {accent}; color: #FFFFFF;
                 }}
                 QGroupBox {{
-                    border: 1px solid #C5CAD3; border-radius: {ui_px(UI_RADIUS_CARD)}px;
+                    border: 1px solid #D2D2D7; border-radius: {ui_px(UI_RADIUS_CARD)}px;
                     margin-top: {ui_px(12)}px; font-weight: 600; background-color: #FFFFFF;
-                    padding-top: {ui_px(6)}px; color: #1A1A1A;
+                    padding-top: {ui_px(6)}px; color: #1D1D1F;
                 }}
                 QGroupBox::title {{ subcontrol-origin: margin; left: {ui_px(12)}px; padding: 0 {ui_px(4)}px; }}
                 QStatusBar {{
-                    color: #1A1A1A; font-size: {ui_px(14)}px; min-height: {ui_px(28)}px;
+                    color: #1D1D1F; font-size: {ui_px(14)}px; min-height: {ui_px(28)}px;
                     padding: {ui_px(2)}px {ui_px(4)}px;
                 }}
-                QCheckBox {{ spacing: {ui_px(8)}px; color: #1A1A1A; }}
+                QCheckBox {{ spacing: {ui_px(8)}px; color: #1D1D1F; }}
                 QScrollBar:vertical {{
-                    background: #F7F8FA; width: {ui_px(10)}px; margin: 0; border: none;
+                    background: #F5F5F7; width: {ui_px(10)}px; margin: 0; border: none;
                 }}
                 QScrollBar::handle:vertical {{
-                    background: #C5CAD3; border-radius: {ui_px(5)}px; min-height: {ui_px(24)}px;
+                    background: #D2D2D7; border-radius: {ui_px(5)}px; min-height: {ui_px(24)}px;
                 }}
                 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
             """
