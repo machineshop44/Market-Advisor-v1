@@ -77,9 +77,15 @@ def _good_friday(year: int) -> date:
     return _easter_sunday(year) - timedelta(days=2)
 
 
+_HOLIDAY_CACHE: dict[int, frozenset[date]] = {}
+
+
 def is_nyse_holiday(d: date | None = None) -> bool:
     d = d or date.today()
-    return d in nyse_holidays(d.year)
+    hols = _HOLIDAY_CACHE.get(d.year)
+    if hols is None:
+        hols = _HOLIDAY_CACHE[d.year] = frozenset(nyse_holidays(d.year))
+    return d in hols
 
 
 def is_equity_session_day(d: date | None = None) -> bool:

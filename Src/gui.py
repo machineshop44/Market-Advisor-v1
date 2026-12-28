@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import (QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBo
                              QFormLayout, QGroupBox, QProgressBar, QStackedWidget,
                              QRadioButton, QButtonGroup,
                              QSystemTrayIcon, QMenu, QAction, QScrollArea, QSizePolicy, QLayout)
-from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QSize, QRect
+from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QSize, QRect, QObject, QEvent
 from PyQt5.QtGui import QPainter, QPen, QColor, QPalette, QPixmap, QPolygon, QIcon, QCursor
 import threading
 
@@ -1813,6 +1813,41 @@ class BackgroundTask(QThread):
                         pass
 
 
+class _NoWheelUnlessFocused(QObject):
+    """Scrolling a settings page must not change the spinbox under the cursor."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel and not obj.hasFocus():
+            event.ignore()
+            return True
+        return False
+
+
+class _ShowAwareTextEdit(QTextEdit):
+    def __init__(self, on_show, parent=None):
+        super().__init__(parent)
+        self._on_show = on_show
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._on_show()
+
+
+_ADVISOR_UI_DEFER = threading.local()
+
+
+def _on_ui_thread() -> bool:
+    """True when called from the Qt GUI thread."""
+    app = QApplication.instance()
+    return app is not None and QThread.currentThread() == app.thread()
+
+
+def _set_style(widget, css: str) -> None:
+    """setStyleSheet only on change — reapplying identical QSS repolishes the widget."""
+    if widget.styleSheet() != css:
+        widget.setStyleSheet(css)
+
+
 class MarketAdvisorGUI(QMainWindow):
     _launch_discord_finished = pyqtSignal(bool, str)
     _log_line_ready = pyqtSignal(str)
@@ -2214,12 +2249,11 @@ class MarketAdvisorGUI(QMainWindow):
             elif lbl.objectName() == "homeBrokerMetric":
                 lbl.setStyleSheet(f"font-size: {ui_px(14)}px;")
             elif lbl.objectName() == "settingsHint":
-                lbl.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
+                lbl.setStyleSheet(
+                    f"color: {theme_colors(self.dark_mode)['muted']}; font-size: {ui_px(11)}px;"
+                )
             elif lbl.objectName() == "settingsVersion":
                 lbl.setText(display_name())
-                lbl.setStyleSheet(
-                    f"color: #6B7280; font-size: {ui_px(12)}px; margin-top: {ui_px(18)}px;"
-                )
             elif lbl.objectName() in ("ipoDisclaimer", "ipoTip"):
                 lbl.setStyleSheet(
                     f"color: {theme_colors(self.dark_mode)['muted']}; "
@@ -2250,6 +2284,7 @@ class MarketAdvisorGUI(QMainWindow):
                 btn.setFixedWidth(ui_px(130))
             elif name == "ipoYahooBtn":
                 btn.setFixedWidth(ui_px(160))
+        self._style_settings_screen()
 
     def _finish_ui_build(self):
         """Deferred scanner/portfolio/settings tabs — window + tray already visible."""
@@ -2827,11 +2862,14 @@ class MarketAdvisorGUI(QMainWindow):
     def get_broker_balances(self, broker_name=None, *, prefer_cache=False):
         """Returns (portfolio_value, buying_power) for either the sandbox or the real broker."""
         broker_name = broker_name or self.cycle_broker_name
-        if prefer_cache and not self.paper_mode:
+        if prefer_cache:
             cached = (getattr(self, "_last_balance_totals", {}) or {}).get(broker_name) or {}
             cp = float(cached.get("p_val") or 0.0)
             cb = float(cached.get("bp") or 0.0)
             if cp > 0 or cb > 0 or cached.get("ok"):
+                return cp, cb
+            if _on_ui_thread():
+                # Cold cache on the Qt thread: the balance poll fills this in.
                 return cp, cb
         if self.paper_mode:
             cash = self.sandbox_cash.get(broker_name, 10000.0)
@@ -2866,7 +2904,7 @@ class MarketAdvisorGUI(QMainWindow):
                 return float(cached.get("p_val") or 0.0), float(cached.get("bp") or 0.0)
             raise
 
-    def _locked_capital_value(self, broker_name=None):
+    def _locked_capital_value(self, broker_name=None, *, prefer_cache=False):
         """OTC/dust/no-quote notional for one broker (cached from Home refresh when possible)."""
         broker_name = broker_name or self.cycle_broker_name
         by_b = getattr(self, "_last_locked_by_broker", None) or {}
@@ -2881,7 +2919,13 @@ class MarketAdvisorGUI(QMainWindow):
                 holdings.append(a)
         if not holdings:
             try:
-                for a in self.get_broker_holdings(broker_name) or []:
+                if prefer_cache:
+                    # A flat book has no snapshot rows; never turn that into a live
+                    # broker holdings call on the 1s director tick.
+                    rows = (getattr(self, "_holdings_cache_by_broker", None) or {}).get(broker_name) or []
+                else:
+                    rows = self.get_broker_holdings(broker_name) or []
+                for a in rows:
                     row = dict(a)
                     row.setdefault("broker", broker_name)
                     holdings.append(row)
@@ -2893,7 +2937,7 @@ class MarketAdvisorGUI(QMainWindow):
         """(effective_equity, buying_power, locked_value) — equity net of locked bags."""
         broker_name = broker_name or self.cycle_broker_name
         p_val, bp = self.get_broker_balances(broker_name, prefer_cache=prefer_cache)
-        locked = self._locked_capital_value(broker_name)
+        locked = self._locked_capital_value(broker_name, prefer_cache=prefer_cache)
         eff = _auto_cycle.effective_book_equity(p_val, locked)
         return eff, bp, locked
 
@@ -3112,7 +3156,7 @@ class MarketAdvisorGUI(QMainWindow):
                             f"[{broker_name}] Cost basis unknown for {tu} — "
                             f"TTP/scale-in/ROI gated until avg cost is available "
                             f"(broker avg / journal VWAP / tracked / last-known). "
-                            f"Paste avg from the broker app in Settings → Cost basis "
+                            f"Paste avg from the broker app in Settings → Brokers → Cost basis "
                             f"(e.g. {broker_name}:{tu}=<avg>)"
                         )
                     except Exception:
@@ -5534,7 +5578,7 @@ class MarketAdvisorGUI(QMainWindow):
                         "Coinbase": "COINBASE",
                         "E*TRADE": "ETRADE",
                     }.get(broker_name, broker_name)
-                    eff_eq, eff_bp, _ = self.get_effective_balances(broker_name)
+                    eff_eq, eff_bp, _ = self.get_effective_balances(broker_name, prefer_cache=True)
                     # DD tracks total equity — locked-set membership changes intraday
                     # and would jump effective equity vs the day-open watermark.
                     dd_eq = float(p_val or eff_eq or 0.0)
@@ -5813,15 +5857,46 @@ class MarketAdvisorGUI(QMainWindow):
             running = bool(monitor.is_running())
         except Exception:
             running = False
-        healthy = False
-        if running:
+        if not running:
+            self._apply_web_monitor_probe(False, False, now)
+            return
+        # The TLS probe can block up to 1.5s — keep it off the 1s UI tick.
+        if getattr(self, "_monitor_probe_in_flight", False):
+            return
+        last = float(getattr(self, "_monitor_probe_at", 0.0) or 0.0)
+        if now - last < 10.0:
+            return
+        self._monitor_probe_at = now
+        self._monitor_probe_in_flight = True
+        gen = getattr(self, "_monitor_start_gen", 0)
+
+        def work():
             try:
-                healthy = bool(monitor.probe_localhost(timeout_sec=1.5))
+                return bool(monitor.probe_localhost(timeout_sec=1.5))
             except Exception:
-                healthy = False
-            if healthy:
-                self._monitor_probe_miss_at = 0.0
+                return False
+
+        def done(healthy):
+            self._monitor_probe_in_flight = False
+            if gen != getattr(self, "_monitor_start_gen", 0):
                 return
+            if getattr(self, "_monitor_restart_in_flight", False):
+                return
+            try:
+                still_up = bool(monitor.is_running())
+            except Exception:
+                still_up = False
+            self._apply_web_monitor_probe(still_up, bool(healthy) and still_up, time.time())
+
+        def fail(_err):
+            self._monitor_probe_in_flight = False
+
+        self._run_quiet_task(work, done, fail)
+
+    def _apply_web_monitor_probe(self, running, healthy, now):
+        if running and healthy:
+            self._monitor_probe_miss_at = 0.0
+            return
         action, miss_at = monitor.monitor_probe_action(
             getattr(self, "_monitor_probe_miss_at", 0.0),
             now,
@@ -5947,7 +6022,7 @@ class MarketAdvisorGUI(QMainWindow):
         )
         box.setInformativeText(
             "On your phone: Companion Settings → Scan setup QR (or paste the "
-            "new TLS fingerprint from Settings → Companion…).\n\n"
+            "new TLS fingerprint from Settings → Companion → Configure…).\n\n"
             f"New pin:\n{fp}"
         )
         scan_btn = box.addButton("Show setup QR", QMessageBox.AcceptRole)
@@ -6424,11 +6499,22 @@ class MarketAdvisorGUI(QMainWindow):
 
             payload = aq.monitor_payload(limit=5)
             payload["ai_enabled"] = dai.ai_enabled(self.settings)
-            payload["ai_configured"] = dai.ai_configured(self.settings)
+            payload["ai_configured"] = self._ai_configured_cached()
             payload["desk_health"] = dict(getattr(self, "_last_desk_health", None) or {})
             return payload
         except Exception:
             return {"count": 0, "pending": [], "ai_enabled": False, "ai_configured": False}
+
+    def _ai_configured_cached(self) -> bool:
+        """ai_configured reads Windows Credential Manager; reuse it between monitor ticks."""
+        now = time.time()
+        hit = getattr(self, "_ai_configured_cache", None)
+        if hit and now - hit[0] < 60.0:
+            return hit[1]
+        import desk_advisor_ai as dai
+        val = bool(dai.ai_configured(self.settings))
+        self._ai_configured_cache = (now, val)
+        return val
 
     def _session_market_labels(self) -> tuple[str, str]:
         market = "Unknown"
@@ -7317,11 +7403,11 @@ class MarketAdvisorGUI(QMainWindow):
         try:
             import desk_advisor_ai as dai
 
-            if not dai.ai_configured(self.settings):
-                return
             now = time.time()
             last = float(getattr(self, "_desk_health_ai_at", 0.0) or 0.0)
             if now - last < 900.0:
+                return
+            if not self._ai_configured_cached():
                 return
             self._desk_health_ai_at = now
             log_lines = list(getattr(self, "_recent_log_lines", []) or [])[-40:]
@@ -8110,23 +8196,24 @@ class MarketAdvisorGUI(QMainWindow):
             try:
                 import hashlib
                 import json as _json
-                import copy as _copy
-
-                fp_payload = _copy.deepcopy(status_payload)
+                fp_payload = dict(status_payload)
                 # Drop per-second / per-refresh timestamps that would defeat the skip
                 rt = fp_payload.get("desk_runtime") or {}
                 if isinstance(rt, dict):
-                    rt.pop("stall_sec", None)
+                    fp_payload["desk_runtime"] = {k: v for k, v in rt.items() if k != "stall_sec"}
                 dh = fp_payload.get("desk_health") or {}
                 if isinstance(dh, dict):
-                    dh.pop("at", None)
+                    fp_payload["desk_health"] = {k: v for k, v in dh.items() if k != "at"}
                 sn = fp_payload.get("desk_snags") or {}
                 if isinstance(sn, dict):
-                    sn.pop("at", None)
-                    for item in sn.get("snags") or []:
-                        if isinstance(item, dict):
-                            item.pop("at", None)
-                            item.pop("ts", None)
+                    sn = {k: v for k, v in sn.items() if k != "at"}
+                    if sn.get("snags"):
+                        sn["snags"] = [
+                            {k: v for k, v in item.items() if k not in ("at", "ts")}
+                            if isinstance(item, dict) else item
+                            for item in sn["snags"]
+                        ]
+                    fp_payload["desk_snags"] = sn
                 fp = hashlib.sha1(
                     _json.dumps(fp_payload, sort_keys=True, default=str).encode("utf-8"),
                     usedforsecurity=False,  # change-detection fingerprint, not a security hash
@@ -8440,11 +8527,16 @@ class MarketAdvisorGUI(QMainWindow):
             text = f"Equities: {equity_text}  ·  Crypto: 24/7"
             color = equity_color if label != "REGULAR" else open_color
 
-        self.market_status_lbl.setText(text)
-        self.market_status_lbl.setStyleSheet(
+        css = (
             f"font-size: {ui_px(14)}px; font-weight: 600; color: {color}; "
             f"padding: {ui_px(2)}px {ui_px(10)}px {ui_px(2)}px {ui_px(8)}px;"
         )
+        sig = (text, css, view == "Coinbase")
+        if sig == getattr(self, "_market_status_sig", None) and self.market_status_lbl.styleSheet() == css:
+            return
+        self._market_status_sig = sig
+        self.market_status_lbl.setText(text)
+        _set_style(self.market_status_lbl, css)
         self.market_status_lbl.setToolTip(
             "Robinhood equities (ET):\n"
             "• Regular 9:30am–4pm — fractionals OK\n"
@@ -8515,6 +8607,18 @@ class MarketAdvisorGUI(QMainWindow):
         task.finished.connect(lambda: self.active_threads.remove(task) if task in self.active_threads else None)
         self.active_threads.append(task)
         task.start()
+
+    def _run_quiet_task(self, work, done, fail=None):
+        """Background helper for UI upkeep; failures stay out of the status bar and Discord."""
+        task = BackgroundTask(work)
+        task.result_ready.connect(done)
+        task.error_occurred.connect(fail or (lambda _err: None))
+        task.finished.connect(
+            lambda: self.active_threads.remove(task) if task in self.active_threads else None
+        )
+        self.active_threads.append(task)
+        task.start()
+        return task
 
     def _send_cycle_error_discord(self, fname, err):
         """Discord identical cycle errors at most once per 10 minutes (log always).
@@ -8599,8 +8703,32 @@ class MarketAdvisorGUI(QMainWindow):
             return
         if not self._log_line_matches_filter(log_line, self._activity_log_filter()):
             return
-        self.log_text_edit.append(log_line)
-        n = getattr(self, "_log_ui_append_count", 0) + 1
+        if not self.log_text_edit.isVisible():
+            # Repaint once when the Activity tab is shown.
+            self._log_view_dirty = True
+            return
+        pending = getattr(self, "_log_ui_pending", None)
+        if pending is None:
+            pending = self._log_ui_pending = []
+        pending.append(log_line)
+        if not getattr(self, "_log_ui_flush_queued", False):
+            self._log_ui_flush_queued = True
+            QTimer.singleShot(150, self._flush_log_lines_ui)
+
+    def _on_log_view_shown(self):
+        if getattr(self, "_log_view_dirty", False):
+            self._log_ui_append_count = 0
+            self._refresh_activity_log_view()
+
+    def _flush_log_lines_ui(self):
+        self._log_ui_flush_queued = False
+        pending = getattr(self, "_log_ui_pending", None) or []
+        self._log_ui_pending = []
+        if not pending or not hasattr(self, "log_text_edit"):
+            return
+        for line in pending:
+            self.log_text_edit.append(line)
+        n = getattr(self, "_log_ui_append_count", 0) + len(pending)
         self._log_ui_append_count = n
         # Cap QTextEdit growth to match in-memory buffer (unbounded append freezes UI after long runs)
         try:
@@ -8636,6 +8764,8 @@ class MarketAdvisorGUI(QMainWindow):
     def _refresh_activity_log_view(self):
         if not hasattr(self, "log_text_edit"):
             return
+        self._log_view_dirty = False
+        self._log_ui_pending = []
         # Preserve scroll-at-bottom behavior when following the live log
         bar = self.log_text_edit.verticalScrollBar()
         follow = bar.value() >= bar.maximum() - 4
@@ -9179,7 +9309,7 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.home_basis_nudge.setToolTip(
             "Holdings with unknown avg cost cannot use honest TTP/ROI/scale-in. "
-            "Fix via Settings → Cost basis paste (e.g. Robinhood:SHIB=0.000012)."
+            "Fix via Settings → Brokers → Cost basis (e.g. Robinhood:SHIB=0.000012)."
         )
         brokers_layout.addWidget(self.home_basis_nudge)
 
@@ -10528,7 +10658,7 @@ class MarketAdvisorGUI(QMainWindow):
         header_bar.addWidget(clear_log_btn)
         layout.addLayout(header_bar)
 
-        self.log_text_edit = QTextEdit()
+        self.log_text_edit = _ShowAwareTextEdit(self._on_log_view_shown)
         self.log_text_edit.setReadOnly(True)
         # Seed once from the capped in-memory buffer (not the multi-MB disk file)
         seed = "\n".join(self._filtered_log_lines())
@@ -11476,16 +11606,10 @@ class MarketAdvisorGUI(QMainWindow):
 
     def build_settings_screen(self):
         tab = QWidget()
-        scroll = CompactScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-
+        tab.setObjectName("settingsTab")
+        # Controls are created here, then arranged into the sidebar pages below.
         inner = QWidget()
         layout = QVBoxLayout(inner)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
 
         # Brokers — status summary here; credentials live in per-broker dialogs
         brokers_group = QGroupBox("Brokers")
@@ -11700,14 +11824,6 @@ class MarketAdvisorGUI(QMainWindow):
         self.risk_posture_hint.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
         posture_outer.addWidget(self.risk_posture_hint)
 
-        broker_posture_toggle = QHBoxLayout()
-        self.broker_posture_btn = QPushButton("Show per-broker…")
-        self.broker_posture_btn.setToolTip("Override Risk Posture per broker (blank = global Mode)")
-        self.broker_posture_btn.clicked.connect(self._toggle_broker_posture_settings)
-        broker_posture_toggle.addWidget(self.broker_posture_btn)
-        broker_posture_toggle.addStretch()
-        posture_outer.addLayout(broker_posture_toggle)
-
         self.broker_posture_group = QWidget()
         self.broker_posture_group.setVisible(False)
         bp_inner = QVBoxLayout(self.broker_posture_group)
@@ -11754,17 +11870,6 @@ class MarketAdvisorGUI(QMainWindow):
         gs_row.addStretch(1)
         layout.addLayout(gs_row)
 
-        # Cost basis — collapsed by default (rare fix)
-        basis_toggle = QHBoxLayout()
-        self.cost_basis_btn = QPushButton("Show cost basis paste…")
-        self.cost_basis_btn.setToolTip(
-            "Rare fix: paste avg costs when broker/journal cannot seed TTP/ROI"
-        )
-        self.cost_basis_btn.clicked.connect(self._toggle_cost_basis_settings)
-        basis_toggle.addWidget(self.cost_basis_btn)
-        basis_toggle.addStretch()
-        layout.addLayout(basis_toggle)
-
         self.cost_basis_group = QGroupBox("Cost basis")
         self.cost_basis_group.setVisible(False)
         basis_outer = QVBoxLayout()
@@ -11807,12 +11912,6 @@ class MarketAdvisorGUI(QMainWindow):
         self.advisor_settings_summary_lbl.setObjectName("settingsHint")
         self.advisor_settings_summary_lbl.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
         adv_toggle_row.addWidget(self.advisor_settings_summary_lbl, 1)
-        self.advisor_settings_btn = QPushButton("Show Desk Advisor…")
-        self.advisor_settings_btn.setToolTip(
-            "Advisor ask-before-apply, phone approve/reject, arm/disarm, halt, EOD API"
-        )
-        self.advisor_settings_btn.clicked.connect(self._toggle_advisor_settings)
-        adv_toggle_row.addWidget(self.advisor_settings_btn)
         layout.addLayout(adv_toggle_row)
 
         self.advisor_settings_group = QGroupBox("Desk Advisor")
@@ -12337,9 +12436,6 @@ class MarketAdvisorGUI(QMainWindow):
         self.discord_settings_summary_lbl.setObjectName("settingsHint")
         self.discord_settings_summary_lbl.setStyleSheet(f"color: #888; font-size: {ui_px(11)}px;")
         discord_toggle_row.addWidget(self.discord_settings_summary_lbl, 1)
-        self.discord_settings_btn = QPushButton("Show Discord…")
-        self.discord_settings_btn.clicked.connect(self._toggle_discord_settings)
-        discord_toggle_row.addWidget(self.discord_settings_btn)
         layout.addLayout(discord_toggle_row)
 
         discord_group = QGroupBox("Discord")
@@ -12428,16 +12524,6 @@ class MarketAdvisorGUI(QMainWindow):
         discord_group.setLayout(discord_outer)
         layout.addWidget(discord_group)
         self._update_discord_settings_summary()
-
-        adv_toggle_row = QHBoxLayout()
-        self.advanced_settings_btn = QPushButton("Show Advanced…")
-        self.advanced_settings_btn.setToolTip(
-            "Allocation floors, util/slots, day limits, scale-in, engine intervals"
-        )
-        self.advanced_settings_btn.clicked.connect(self._toggle_advanced_settings)
-        adv_toggle_row.addWidget(self.advanced_settings_btn)
-        adv_toggle_row.addStretch()
-        layout.addLayout(adv_toggle_row)
 
         self.advanced_settings_group = QGroupBox("Advanced")
         self.advanced_settings_group.setVisible(False)
@@ -13083,29 +13169,517 @@ class MarketAdvisorGUI(QMainWindow):
         self.advanced_settings_group.setLayout(form_layout)
         layout.addWidget(self.advanced_settings_group)
 
-        save_settings_btn = QPushButton("Save Configuration")
-        save_settings_btn.setProperty("uiBtnKind", "primary")
-        save_settings_btn.setProperty("uiBtnExtra", "QPushButton { margin-top: 15px; }")
-        save_settings_btn.setStyleSheet(action_btn_style("primary") + "QPushButton { margin-top: 15px; }")
-        save_settings_btn.clicked.connect(self.save_custom_settings)
-        layout.addWidget(save_settings_btn)
+        self._arrange_settings_screen(tab, {
+            "brokers_hint": brokers_hint,
+            "desk_intro": desk_intro,
+            "posture_intro": posture_intro,
+            "basis_hint": basis_hint,
+            "advisor_intro": advisor_intro,
+            "ai_cloud_hint": ai_cloud_hint,
+            "cursor_hint": cursor_hint,
+            "api_hint": api_hint,
+            "alloc_hint": alloc_hint,
+            "offset_hint": offset_hint,
+        })
+        # Leftover labels and the old collapse buttons are no longer shown.
+        for name in (
+            "broker_posture_group", "cost_basis_group", "advisor_settings_group",
+            "discord_settings_group", "advanced_settings_group",
+        ):
+            if hasattr(self, name):
+                delattr(self, name)
+        inner.deleteLater()
+        self.tabs.addTab(tab, "Settings")
 
+    def _settings_card(self, page, title, hint=None):
+        card = QFrame()
+        card.setObjectName("settingsCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(ui_px(16), ui_px(14), ui_px(16), ui_px(14))
+        lay.setSpacing(ui_px(9))
+        head = QLabel(title)
+        head.setObjectName("settingsCardTitle")
+        lay.addWidget(head)
+        if hint is not None:
+            if isinstance(hint, str):
+                hint = QLabel(hint)
+            hint.setObjectName("settingsHint")
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
+        page.addWidget(card)
+        self._settings_cards.append((card, page, title))
+        return lay
+
+    def _settings_field(self, card, label, widget, *, stretch=False):
+        row = QHBoxLayout()
+        row.setSpacing(ui_px(12))
+        lbl = QLabel(label)
+        lbl.setObjectName("settingsFieldLabel")
+        lbl.setWordWrap(True)
+        tip = widget.toolTip()
+        if tip:
+            lbl.setToolTip(tip)
+        if stretch:
+            lbl.setMinimumWidth(ui_px(120))
+            row.addWidget(lbl, 0)
+            row.addWidget(widget, 1)
+        else:
+            row.addWidget(lbl, 1)
+            widget.setMinimumWidth(ui_px(150 if not isinstance(widget, QComboBox) else 220))
+            row.addWidget(widget, 0, Qt.AlignRight)
+        card.addLayout(row)
+        return row
+
+    def _settings_toggle(self, card, chk, text=None):
+        if text:
+            if not chk.toolTip():
+                chk.setToolTip(chk.text())
+            chk.setText(text)
+        card.addWidget(chk)
+        return chk
+
+    def _settings_buttons(self, card, *buttons):
+        row = QHBoxLayout()
+        row.setSpacing(ui_px(8))
+        for b in buttons:
+            row.addWidget(b)
+        row.addStretch(1)
+        card.addLayout(row)
+
+    def _arrange_settings_screen(self, tab, hints):
+        """Sidebar of categories on the left, one page of cards on the right."""
+        self._settings_cards = []
+        self._settings_pages = {}
+        self._settings_nav = {}
+        self._settings_page_order = []
+
+        outer = QHBoxLayout(tab)
+        outer.setContentsMargins(ui_px(12), ui_px(12), ui_px(12), ui_px(12))
+        outer.setSpacing(ui_px(14))
+
+        side = QFrame()
+        side.setObjectName("settingsSidebar")
+        side.setFixedWidth(ui_px(200))
+        side_lay = QVBoxLayout(side)
+        side_lay.setContentsMargins(ui_px(10), ui_px(14), ui_px(10), ui_px(12))
+        side_lay.setSpacing(ui_px(3))
+        self._settings_sidebar = side
+        side_title = QLabel("Settings")
+        side_title.setObjectName("settingsSideTitle")
+        side_lay.addWidget(side_title)
+        self.settings_search = QLineEdit()
+        self.settings_search.setObjectName("settingsSearch")
+        self.settings_search.setPlaceholderText("Search settings")
+        self.settings_search.setClearButtonEnabled(True)
+        self.settings_search.textChanged.connect(self._filter_settings)
+        side_lay.addWidget(self.settings_search)
+        side_lay.addSpacing(ui_px(8))
+        nav_host = QWidget()
+        nav_host.setObjectName("settingsClear")
+        nav_lay = QVBoxLayout(nav_host)
+        nav_lay.setContentsMargins(0, 0, 0, 0)
+        nav_lay.setSpacing(ui_px(2))
+        nav_scroll = QScrollArea()
+        nav_scroll.setObjectName("settingsScroll")
+        nav_scroll.setWidgetResizable(True)
+        nav_scroll.setFrameShape(QFrame.NoFrame)
+        nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        nav_scroll.setWidget(nav_host)
+        side_lay.addWidget(nav_scroll, 1)
+        self.getting_started_btn.setText("Getting Started")
+        side_lay.addWidget(self.getting_started_btn)
         ver_lbl = QLabel(display_name())
         ver_lbl.setObjectName("settingsVersion")
         ver_lbl.setWordWrap(True)
         ver_lbl.setToolTip(VERSION_NOTE or "")
-        ver_lbl.setStyleSheet(
-            f"color: {theme_colors(self.dark_mode)['muted']}; font-size: {ui_px(12)}px; margin-top: {ui_px(18)}px;"
+        side_lay.addWidget(ver_lbl)
+        outer.addWidget(side)
+
+        main = QVBoxLayout()
+        main.setSpacing(ui_px(8))
+        self._settings_page_title = QLabel("")
+        self._settings_page_title.setObjectName("settingsPageTitle")
+        self._settings_page_sub = QLabel("")
+        self._settings_page_sub.setObjectName("settingsPageSub")
+        self._settings_page_sub.setWordWrap(True)
+        main.addWidget(self._settings_page_title)
+        main.addWidget(self._settings_page_sub)
+        stack = QStackedWidget()
+        stack.setObjectName("settingsStack")
+        self._settings_stack = stack
+        main.addWidget(stack, 1)
+
+        footer = QFrame()
+        footer.setObjectName("settingsFooter")
+        foot = QHBoxLayout(footer)
+        foot.setContentsMargins(ui_px(4), ui_px(8), ui_px(4), 0)
+        foot_hint = QLabel("Changes on every page apply when you save.")
+        foot_hint.setObjectName("settingsHint")
+        foot.addWidget(foot_hint, 1)
+        save_btn = QPushButton("Save Configuration")
+        save_btn.setProperty("uiBtnKind", "primary")
+        save_btn.setStyleSheet(action_btn_style("primary"))
+        save_btn.clicked.connect(self.save_custom_settings)
+        self.settings_save_btn = save_btn
+        foot.addWidget(save_btn)
+        main.addWidget(footer)
+        outer.addLayout(main, 1)
+
+        nav_group = QButtonGroup(tab)
+        nav_group.setExclusive(True)
+        self._settings_nav_group = nav_group
+
+        def page(key, title, subtitle):
+            btn = QPushButton(title)
+            btn.setObjectName("settingsNavBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, k=key: self._show_settings_page(k))
+            nav_group.addButton(btn)
+            nav_lay.addWidget(btn)
+            body = QWidget()
+            body.setObjectName("settingsPage")
+            lay = QVBoxLayout(body)
+            lay.setContentsMargins(0, ui_px(4), ui_px(8), ui_px(8))
+            lay.setSpacing(ui_px(12))
+            scroll = CompactScrollArea()
+            scroll.setObjectName("settingsScroll")
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidget(body)
+            stack.addWidget(scroll)
+            self._settings_pages[key] = (scroll, lay, title, subtitle)
+            self._settings_nav[key] = btn
+            self._settings_page_order.append(key)
+            return lay
+
+        card, field, toggle = self._settings_card, self._settings_field, self._settings_toggle
+
+        p = page("brokers", "Brokers", "Connect accounts and fix missing cost basis.")
+        c = card(p, "Accounts", hints["brokers_hint"])
+        for name, status, btn in (
+            ("Robinhood", self.rh_status_lbl, self.rh_manage_btn),
+            ("Coinbase", self.cb_status_lbl, self.cb_manage_btn),
+            ("E*TRADE", self.et_status_lbl, self.et_manage_btn),
+        ):
+            row = QHBoxLayout()
+            row.setSpacing(ui_px(12))
+            lbl = QLabel(name)
+            lbl.setObjectName("settingsBrokerName")
+            lbl.setMinimumWidth(ui_px(110))
+            row.addWidget(lbl)
+            row.addWidget(status, 1)
+            btn.setMinimumWidth(ui_px(110))
+            row.addWidget(btn)
+            c.addLayout(row)
+        c = card(p, "Cost basis", hints["basis_hint"])
+        c.addWidget(self.cost_basis_paste)
+        self._settings_buttons(c, self.cost_basis_apply_btn)
+
+        p = page("strategy", "Strategy", "How the desk trades and which market regimes it avoids.")
+        c = card(p, "Desk mode", hints["desk_intro"])
+        field(c, "Mode", self.desk_mode_combo)
+        c.addWidget(self.desk_mode_tip_lbl)
+        c.addWidget(self.desk_mode_gate_lbl)
+        c = card(p, "Market regime", "Long-term trend filters for new buys. Exits keep running.")
+        toggle(c, self.crypto_trend_gate_chk, "Crypto bear-regime gate (BTC below 200-day average)")
+        toggle(c, self.equity_trend_gate_chk, "Equity bear-regime gate (SPY below 200-day average)")
+        toggle(c, self.crypto_vol_target_chk, "Trim crypto tickets when BTC volatility is high")
+        toggle(c, self.washout_reclaim_chk, "Washout reclaim (Swing crypto only)")
+        toggle(c, self.crypto_dip_watch_chk, "Dip watch (paper only, never places orders)")
+        c = card(p, "Income holds")
+        toggle(c, self.income_hold_chk, "Hold dividend and tech-ETF names")
+        field(c, "Tickers", self.income_hold_edit, stretch=True)
+
+        p = page("risk", "Risk", "Posture, daily limits and the pauses that stop new buys.")
+        hints["posture_intro"].setText(
+            "How hard the auto-trader presses: concentration, cash buffer, exits, "
+            "scale-in and opportunity swaps. Changing this retunes the Sizing page."
         )
-        layout.addWidget(ver_lbl)
+        c = card(p, "Risk posture", hints["posture_intro"])
+        field(c, "Posture", self.risk_posture_combo)
+        c.addWidget(self.risk_posture_hint)
+        toggle(c, self.auto_scale_growth_chk)
+        self._settings_buttons(c, self.small_bp_preset_btn)
+        c = card(p, "Per-broker posture", "Leave on (global) to follow the posture above.")
+        for bname in BROKER_NAMES:
+            field(c, bname, self._broker_posture_combos[bname])
+        c = card(p, "Daily limits", "Set a dollar limit to 0 to turn it off.")
+        field(c, "Daily profit target ($)", self.profit_spin)
+        field(c, "Max daily loss ($)", self.loss_spin)
+        toggle(c, self.daily_loss_flatten_chk, "Daily loss limit also sells equities before disarming")
+        toggle(c, self.profit_lock_chk, "Profit lock: protect a green day")
+        field(c, "Activate once day P&L is up", self.profit_lock_act_spin)
+        field(c, "Stop buys after giving back", self.profit_lock_give_spin)
+        c = card(p, "Drawdown pauses", hints["alloc_hint"])
+        field(c, "Day drawdown pause", self.day_dd_spin)
+        field(c, "Peak drawdown pause", self.peak_dd_spin)
+        field(c, "Pause length (minutes)", self.dd_pause_spin)
+        c = card(p, "Circuit breakers")
+        toggle(c, self.consec_loss_chk, "Pause new buys after consecutive losses")
+        field(c, "Losses before pause", self.consec_loss_max_spin)
+        field(c, "Pause length (minutes)", self.consec_loss_pause_spin)
+        toggle(c, self.profit_guard_chk, "Profit guard: pause buys when 7-day net is negative")
+        field(c, "Fee drag threshold", self.profit_guard_drag_spin)
+        self._settings_buttons(c, self.profit_guard_ack_btn)
+        toggle(c, self.shadow_guard_chk, "Shadow guardrail: tighten size after poor fills")
+        c = card(p, "Day-trade rules")
+        toggle(c, self.pdt_guard_chk, "Legacy PDT day-trade count")
+        field(c, "Max day trades (5 sessions)", self.pdt_max_spin)
+        field(c, "Equity threshold ($)", self.pdt_eq_spin)
+        field(c, "Rebuy cool-down (minutes)", self.pdt_rebuy_spin)
 
-        layout.addStretch(1)
-        scroll.setWidget(inner)
+        p = page("sizing", "Sizing", "How much cash each trade uses and how many positions stay open.")
+        c = card(p, "Allocation")
+        field(c, "Stock/ETF allocation floor (%)", self.alloc_stock_spin)
+        field(c, "Crypto allocation floor (%)", self.alloc_crypto_spin)
+        field(c, "Target buying-power use (%)", self.bp_util_spin)
+        field(c, "Focus slots (fewer means larger tickets)", self.sizing_focus_spin)
+        field(c, "Minimum order ($)", self.min_dollar_spin)
+        c = card(p, "Risk per trade")
+        field(c, "Equity risked per trade", self.risk_pct_spin)
+        field(c, "Max open book risk", self.max_open_risk_spin)
+        field(c, "Max single-name share of equity (%)", self.name_cap_spin)
+        field(c, "High-conviction size multiplier", self.conviction_mult_spin)
+        c = card(p, "Position limits")
+        field(c, "Max open positions per broker (0 = unlimited)", self.max_pos_spin)
+        field(c, "Max buys per cycle", self.max_buys_spin)
+        field(c, "Max crypto positions across brokers", self.crypto_cluster_spin)
+        c = card(p, "Time of day")
+        toggle(c, self.session_size_curve_chk, "Scale size by session (open, lunch, close, off-hours)")
+        field(c, "Lunch lull multiplier", self.lunch_mult_spin)
+        field(c, "Crypto off-hours multiplier", self.crypto_offhours_spin)
+        c = card(p, "Scale-in", self.scale_in_hint)
+        self.scale_in_hint.setText(
+            "Scale-in bands come from Risk Posture. Save to keep your choice."
+        )
+        toggle(c, self.allow_scale_in_chk, "Add to winning positions")
 
-        outer = QVBoxLayout(tab)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(scroll)
-        self.tabs.addTab(tab, "Settings")
+        p = page("orders", "Orders", "Entry filters, order types, stops and end-of-day exits.")
+        c = card(p, "Entry filters")
+        toggle(c, self.liquidity_chk, "Skip wide-spread or thin-volume entries")
+        toggle(c, self.anti_chase_chk, "Anti-chase: skip buys after a fast 2-hour run")
+        field(c, "2-hour run threshold", self.anti_chase_spin)
+        toggle(c, self.quality_rank_chk, "Use entry quality (volume, VWAP, strength) in ranking")
+        field(c, "Extra crypto fee buffer on small books (%)", self.micro_crypto_edge_spin)
+        c = card(p, "Order types", hints["offset_hint"])
+        toggle(c, self.use_limit_entries_chk, "Limit entry buys")
+        toggle(c, self.use_limit_exits_chk, "Limit exit sells")
+        field(c, "Limit order buffer (%)", self.offset_spin)
+        toggle(c, self.cb_maker_chk, "Coinbase maker entries (post-only bid)")
+        field(c, "Maker wait before cancel", self.cb_maker_timeout_spin)
+        c = card(p, "Stops and fractional shares")
+        toggle(c, self.attach_stops_chk, "Attach protective stops after buys")
+        toggle(c, self.prefer_whole_shares_chk, "Prefer whole shares so broker stops can attach")
+        toggle(c, self.allow_frac_ttp_chk, "Allow fractional shares with software trailing stop")
+        c = card(p, "Exits")
+        toggle(c, self.et_flatten_close_chk, "Flatten E*TRADE equities before close")
+        toggle(c, self.et_hold_winners_chk, "Hold E*TRADE winners overnight")
+        toggle(c, self.manage_exits_chk, "Keep managing exits after a broker is disarmed")
+        toggle(c, self.panic_halt_flatten_chk, "Panic Halt also sells equities")
+
+        p = page("advisor", "Advisor", "Approvals, broker focus and the AI providers behind trade briefs.")
+        self.advisor_settings_summary_lbl.setWordWrap(True)
+        c = card(p, "Approvals", self.advisor_settings_summary_lbl)
+        toggle(c, self.advisor_ask_chk, "Ask before applying Advisor buys")
+        toggle(c, self.advisor_ai_auto_apply_chk, "Auto-apply when the Advisor approves")
+        toggle(c, self.advisor_ai_auto_reject_chk, "Auto-reject when the Advisor says skip")
+        toggle(c, self.advisor_ai_local_fallback_apply_chk, "Also auto-apply when AI budget falls back to local rules")
+        c = card(p, "AI providers", hints["ai_cloud_hint"])
+        field(c, "Preferred AI", self.advisor_ai_source_combo)
+        cloud = self.advisor_ai_cloud_group
+        cloud.setObjectName("settingsClear")
+        cloud_lay = cloud.layout()
+        cloud_lay.setSpacing(ui_px(9))
+        # Rebuild the cloud block in the same one-setting-per-row style.
+        cloud_new = QWidget()
+        cloud_new.setObjectName("settingsClear")
+        cl = QVBoxLayout(cloud_new)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(ui_px(9))
+        for label, attr in (
+            ("Gemini key", "advisor_ai_key_gemini_edit"),
+            ("Groq key", "advisor_ai_key_groq_edit"),
+            ("OpenRouter key", "advisor_ai_key_openrouter_edit"),
+            ("OpenAI key", "advisor_ai_key_openai_edit"),
+            ("xAI Grok key", "advisor_ai_key_xai_edit"),
+        ):
+            field(cl, label, getattr(self, attr), stretch=True)
+        row = QHBoxLayout()
+        row.addWidget(self.advisor_ai_show_key_chk)
+        row.addStretch(1)
+        row.addWidget(self.advisor_ai_test_btn)
+        cl.addLayout(row)
+        toggle(cl, self.advisor_ai_failover_chk, "Fail over to the next provider")
+        field(cl, "Failover order", self.advisor_ai_failover_edit, stretch=True)
+        toggle(cl, self.advisor_ai_second_chk, "Require a second opinion on approvals")
+        toggle(cl, self.advisor_ai_local_clear_chk, "Skip cloud AI when local rules are already clear")
+        toggle(cl, self.advisor_ai_xai_research_chk, "Grok live research (web and X search)")
+        c.addWidget(cloud_new)
+        self.advisor_ai_cloud_group = cloud_new
+        self._sync_advisor_ai_fields()
+        c = card(p, "Ollama comparison", "Logs a local model's verdicts beside the live Advisor. Never trades.")
+        toggle(c, self.ollama_shadow_chk, "Shadow-compare Ollama on the same proposals")
+        field(c, "Ollama URL", self.ollama_shadow_url_edit, stretch=True)
+        field(c, "Model", self.ollama_shadow_model_edit, stretch=True)
+        self._settings_buttons(c, self.ollama_shadow_report_btn)
+        c = card(p, "Broker focus")
+        field(c, "Desk focus", self.desk_focus_mode_combo)
+        field(c, "Manual focus broker", self.desk_focus_broker_combo)
+        field(c, "Preferred primary broker", self.desk_preferred_primary_combo)
+        toggle(c, self.advisor_focus_auto_chk, "Fast-path buys on the focus broker")
+        toggle(c, self.desk_focus_park_others_chk, "Park buy engines on other brokers")
+        field(c, "Auto-park when combined equity is under ($)", self.desk_focus_park_auto_spin)
+        toggle(c, self.capital_park_micro_chk, "Park Coinbase buys when cash is low")
+        field(c, "Minimum deployable cash ($)", self.capital_min_deploy_spin)
+
+        p = page("alerts", "Alerts", "Discord notifications and heartbeats.")
+        self.discord_settings_summary_lbl.setWordWrap(True)
+        c = card(p, "Discord", self.discord_settings_summary_lbl)
+        row = QHBoxLayout()
+        lbl = QLabel("Webhook")
+        lbl.setObjectName("settingsFieldLabel")
+        row.addWidget(lbl, 1)
+        row.addWidget(self.discord_webhook_status_lbl)
+        row.addWidget(self.discord_webhook_btn)
+        c.addLayout(row)
+        field(c, "Notification level", self.discord_lvl_combo)
+        field(c, "Hourly heartbeat", self.discord_hb_combo)
+        field(c, "Big-win ROI (%)", self.discord_big_win_spin)
+        toggle(c, self.desk_snag_discord_chk, "Alert on new desk watchdog warnings")
+        self._settings_buttons(c, self.discord_test_btn)
+
+        p = page("companion", "Companion", "Phone access and the read-only Cursor monitor.")
+        c = card(p, "Web monitor and phone app", hints["api_hint"])
+        row = QHBoxLayout()
+        self.companion_status_lbl.setWordWrap(True)
+        row.addWidget(self.companion_status_lbl, 1)
+        self.companion_cfg_btn.setText("Configure…")
+        row.addWidget(self.companion_cfg_btn)
+        c.addLayout(row)
+        toggle(c, self.monitor_controls_main_chk, "Allow phone controls (approve, arm, halt, EOD)")
+        c = card(p, "Cursor monitor", hints["cursor_hint"])
+        toggle(c, self.cursor_monitor_chk, "Enable read-only Cursor monitor token")
+        self.cursor_monitor_fields.setObjectName("settingsClear")
+        c.addWidget(self.cursor_monitor_fields)
+
+        p = page("engines", "Engines", "How often each engine runs, in seconds.")
+        c = card(p, "Polling intervals")
+        field(c, "Crypto (minimum 30s)", self.c_spin)
+        field(c, "Breakouts (minimum 60s)", self.p_spin)
+        field(c, "Core ETFs (minimum 120s)", self.core_spin)
+        field(c, "Portfolio (minimum 30s)", self.port_spin)
+        field(c, "Balance refresh (minimum 30s)", self.bal_spin)
+
+        nav_lay.addStretch(1)
+        for key in self._settings_page_order:
+            self._settings_pages[key][1].addStretch(1)
+
+        self._settings_wheel_guard = _NoWheelUnlessFocused(tab)
+        for cls in (QComboBox, QSpinBox, QDoubleSpinBox):
+            for w in stack.findChildren(cls):
+                w.setFocusPolicy(Qt.StrongFocus)
+                w.installEventFilter(self._settings_wheel_guard)
+        for combo in stack.findChildren(QComboBox):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+
+        self._settings_tab = tab
+        self._show_settings_page("brokers")
+        self._style_settings_screen()
+
+    def _show_settings_page(self, key):
+        entry = (getattr(self, "_settings_pages", None) or {}).get(key)
+        if entry is None:
+            return
+        scroll, _lay, title, subtitle = entry
+        self._settings_stack.setCurrentWidget(scroll)
+        self._settings_nav[key].setChecked(True)
+        self._settings_page_title.setText(title)
+        self._settings_page_sub.setText(subtitle)
+        self._settings_current_page = key
+
+    def _filter_settings(self, text):
+        needle = str(text or "").strip().lower()
+        matches = {}
+        for card, page_lay, title in getattr(self, "_settings_cards", []):
+            hit = True
+            if needle:
+                words = [title]
+                for w in card.findChildren(QLabel) + card.findChildren(QCheckBox) + card.findChildren(QPushButton):
+                    words.append(w.text())
+                    words.append(w.toolTip())
+                hit = needle in " ".join(words).lower()
+            card.setVisible(hit)
+            if hit:
+                matches[id(page_lay)] = True
+        first = None
+        for key in getattr(self, "_settings_page_order", []):
+            _scroll, lay, title, _sub = self._settings_pages[key]
+            visible = (not needle) or id(lay) in matches or needle in title.lower()
+            if needle and visible and id(lay) not in matches:
+                for card, page_lay, _t in self._settings_cards:
+                    if page_lay is lay:
+                        card.setVisible(True)
+            self._settings_nav[key].setVisible(visible)
+            if visible and first is None:
+                first = key
+        current = getattr(self, "_settings_current_page", None)
+        if first and (current is None or self._settings_nav[current].isHidden()):
+            self._show_settings_page(first)
+
+    def _style_settings_screen(self):
+        tab = getattr(self, "_settings_tab", None)
+        if tab is None:
+            return
+        tc = theme_colors(self.dark_mode)
+        if self.dark_mode:
+            panel, line, hover, field_bg = "#2C2C2E", "#3A3A3C", "#3A3A3C", "#1C1C1E"
+        else:
+            panel, line, hover, field_bg = "#F5F5F7", "#E0E0E5", "#E8E8ED", "#FFFFFF"
+        accent = tc["accent"]
+        r = ui_px(UI_RADIUS_CARD)
+        self._settings_sidebar.setFixedWidth(ui_px(200))
+        tab.setStyleSheet(f"""
+            QFrame#settingsSidebar, QFrame#settingsCard {{
+                background-color: {panel}; border: 1px solid {line}; border-radius: {r}px;
+            }}
+            QWidget#settingsClear, QWidget#settingsPage, QStackedWidget#settingsStack,
+            QScrollArea#settingsScroll, QScrollArea#settingsScroll > QWidget > QWidget {{
+                background-color: transparent;
+            }}
+            QFrame#settingsCard QCheckBox {{ background-color: transparent; color: {tc['text']}; font-size: {ui_px(13)}px; }}
+            QFrame#settingsCard QCheckBox::indicator {{
+                width: {ui_px(16)}px; height: {ui_px(16)}px; border: 1px solid {tc['muted']};
+                border-radius: {ui_px(4)}px; background-color: {field_bg};
+            }}
+            QFrame#settingsCard QCheckBox::indicator:checked {{
+                background-color: {accent}; border-color: {accent};
+            }}
+            QFrame#settingsCard QLineEdit, QFrame#settingsCard QTextEdit,
+            QFrame#settingsCard QSpinBox, QFrame#settingsCard QDoubleSpinBox,
+            QFrame#settingsCard QComboBox {{ background-color: {field_bg}; }}
+            QFrame#settingsCard QComboBox QAbstractItemView {{ background-color: {field_bg}; }}
+            QLabel#settingsSideTitle {{ font-size: {ui_px(17)}px; font-weight: 700; padding: 0 {ui_px(6)}px {ui_px(6)}px; }}
+            QLabel#settingsPageTitle {{ font-size: {ui_px(22)}px; font-weight: 700; }}
+            QLabel#settingsPageSub {{ font-size: {ui_px(13)}px; color: {tc['muted']}; }}
+            QLabel#settingsCardTitle {{ font-size: {ui_px(14)}px; font-weight: 600; color: {tc['text']}; }}
+            QLabel#settingsFieldLabel {{ font-size: {ui_px(13)}px; }}
+            QLabel#settingsBrokerName {{ font-size: {ui_px(14)}px; font-weight: 600; }}
+            QPushButton#settingsNavBtn {{
+                background-color: transparent; border: none; text-align: left;
+                color: {tc['text']}; font-size: {ui_px(13)}px;
+                padding: {ui_px(8)}px {ui_px(12)}px; border-radius: {ui_px(8)}px;
+            }}
+            QPushButton#settingsNavBtn:hover {{ background-color: {hover}; }}
+            QPushButton#settingsNavBtn:checked {{ background-color: {accent}; color: #FFFFFF; font-weight: 600; }}
+            QFrame#settingsFooter {{ border: none; border-top: 1px solid {line}; }}
+        """)
+        for lbl in tab.findChildren(QLabel):
+            name = lbl.objectName()
+            if name == "settingsHint":
+                _set_style(lbl, f"color: {tc['muted']}; font-size: {ui_px(12)}px;")
+            elif name == "settingsVersion":
+                _set_style(lbl, f"color: {tc['muted']}; font-size: {ui_px(11)}px; padding: {ui_px(6)}px {ui_px(4)}px 0;")
 
     def _build_broker_login_dialogs(self):
         """Credential fields live in per-broker dialogs so Settings stays trading-focused."""
@@ -14492,14 +15066,17 @@ class MarketAdvisorGUI(QMainWindow):
     def _reset_autotrader_banner_style(self):
         if not hasattr(self, 'at_status_frame'):
             return
+        self._engine_banner_sig = None
         border = "#2A2F3A" if self.dark_mode else "#D8DCE3"
         self.at_status_frame.setMaximumHeight(ui_px(48))
-        self.at_status_frame.setStyleSheet(
+        _set_style(
+            self.at_status_frame,
             f"QFrame#autoTraderBanner {{ background-color: transparent; border: 1px solid {border}; "
             f"border-radius: {ui_px(UI_RADIUS_FRAME)}px; padding: {ui_px(2)}px; }}"
         )
         if hasattr(self, 'at_status_lbl'):
-            self.at_status_lbl.setStyleSheet(
+            _set_style(
+                self.at_status_lbl,
                 f"font-size: {ui_px(13)}px; font-weight: 600; background-color: transparent;"
             )
         if hasattr(self, 'bot_animator'):
@@ -14510,6 +15087,9 @@ class MarketAdvisorGUI(QMainWindow):
         msg = str(text or "")
         if len(msg) > 110:
             msg = msg[:107] + "…"
+        sig = (str(text or ""), accent_color, bool(self.dark_mode), ui_scale())
+        if sig == getattr(self, "_engine_banner_sig", None) and self.at_status_lbl.text() == msg:
+            return
         self.at_status_lbl.setText(msg)
         self.at_status_lbl.setToolTip(str(text or ""))
         self._monitor_banner = text
@@ -14518,12 +15098,14 @@ class MarketAdvisorGUI(QMainWindow):
             self.bot_animator.set_dark(self.dark_mode)
         if accent_color:
             border = accent_color
-            self.at_status_frame.setStyleSheet(
+            _set_style(
+                self.at_status_frame,
                 f"QFrame#autoTraderBanner {{ background-color: transparent; border: 2px solid {border}; "
                 f"border-radius: {ui_px(UI_RADIUS_FRAME)}px; padding: {ui_px(2)}px; }}"
             )
         else:
             self._reset_autotrader_banner_style()
+        self._engine_banner_sig = sig
 
     def _is_broker_auto_trading(self, broker_name=None):
         broker_name = broker_name or self.cycle_broker_name
@@ -16219,7 +16801,7 @@ class MarketAdvisorGUI(QMainWindow):
             self._coach_tip(
                 "growth_posture_small_book",
                 f"Combined equity ~{format_currency(master)} — try Risk Posture → Growth "
-                f"or Advanced → Apply Growth preset for larger tickets and wider DD rails.",
+                f"or Settings → Risk → Apply Growth preset for larger tickets and wider DD rails.",
                 cooldown_sec=86400,
             )
         except Exception:
@@ -16535,6 +17117,7 @@ class MarketAdvisorGUI(QMainWindow):
             rows,
             settings=self.settings,
             posture=self.settings.get("risk_posture", "balanced"),
+            cache_only=True,
         )
         self._last_portfolio_heat = snap
         c = snap.get("combined") or {}
@@ -17006,7 +17589,7 @@ class MarketAdvisorGUI(QMainWindow):
         import analytics
         import desk_orchestration as do
         ctx_map = ctx_map if ctx_map is not None else (
-            self._get_trader_context_map(max_age=30.0, allow_build=True)
+            self._get_trader_context_map(max_age=30.0, allow_build=False)
         )
         ctx_map = self._overlay_live_armed_flags(ctx_map)
         focus = focus or do.resolve_focus_broker(ctx_map, self.settings)
@@ -17177,54 +17760,62 @@ class MarketAdvisorGUI(QMainWindow):
                 except Exception:
                     pass
                 try:
-                    # Only journal an outside close when this cycle still has a live price.
-                    # No guessed close. Tag edge_exclude so crypto edge multiplier ignores it.
-                    live_px = 0.0
-                    try:
-                        br = self.brokers.get(broker)
-                        if br:
-                            live_px = float(br.get_live_price(tick) or 0.0) or 0.0
-                    except Exception:
-                        live_px = 0.0
-                    if live_px <= 0:
-                        self.log_event(
-                            f"[{broker}] External sell seen — {tick} "
-                            f"(was {prev_sh:.4g} sh) — no live price, not journaled"
-                        )
-                        continue
                     avg = 0.0
                     try:
                         avg = float(self._avg_cost_for(broker, tick) or 0.0)
                     except Exception:
                         avg = 0.0
-                    entry = {
-                        "broker": broker,
-                        "side": "SELL",
-                        "ticker": tick,
-                        "qty": prev_sh,
-                        "price": live_px,
-                        "status": "External",
-                        "reason": (
-                            "Position closed outside Market Advisor "
-                            "(broker app / manual — not partial TTP)"
-                        ),
-                        "paper": bool(self.paper_mode),
-                        "engine": "EXTERNAL",
-                        "edge_exclude": True,
-                    }
-                    if avg > 0:
-                        try:
-                            entry["roi_net"] = round((live_px - avg) / avg, 6)
-                        except Exception:
-                            pass
-                    journal.log_trade(entry)
-                    self.log_event(
-                        f"[{broker}] External sell logged — {tick} "
-                        f"(was {prev_sh:.4g} sh @ ${live_px:.4g}, not in MA path)"
+                    br = self.brokers.get(broker)
+                    paper = bool(self.paper_mode)
+                    self._run_quiet_task(
+                        lambda b=broker, t=tick, q=prev_sh, a=avg, o=br, p=paper:
+                            self._bg_journal_external_sell(b, t, q, a, o, p),
+                        lambda _res: None,
                     )
                 except Exception:
                     pass
             snap_store[broker] = current
+
+    def _bg_journal_external_sell(self, broker, tick, prev_sh, avg, br, paper):
+        # Only journal an outside close when this cycle still has a live price.
+        # No guessed close. Tag edge_exclude so crypto edge multiplier ignores it.
+        live_px = 0.0
+        try:
+            if br:
+                live_px = float(br.get_live_price(tick) or 0.0) or 0.0
+        except Exception:
+            live_px = 0.0
+        if live_px <= 0:
+            self.log_event(
+                f"[{broker}] External sell seen — {tick} "
+                f"(was {prev_sh:.4g} sh) — no live price, not journaled"
+            )
+            return
+        entry = {
+            "broker": broker,
+            "side": "SELL",
+            "ticker": tick,
+            "qty": prev_sh,
+            "price": live_px,
+            "status": "External",
+            "reason": (
+                "Position closed outside Market Advisor "
+                "(broker app / manual — not partial TTP)"
+            ),
+            "paper": bool(paper),
+            "engine": "EXTERNAL",
+            "edge_exclude": True,
+        }
+        if avg > 0:
+            try:
+                entry["roi_net"] = round((live_px - avg) / avg, 6)
+            except Exception:
+                pass
+        journal.log_trade(entry)
+        self.log_event(
+            f"[{broker}] External sell logged — {tick} "
+            f"(was {prev_sh:.4g} sh @ ${live_px:.4g}, not in MA path)"
+        )
 
     def _refresh_fill_chip(self):
         """Home fill-slip / fee feedback chip (execution quality visibility)."""
@@ -17443,7 +18034,7 @@ class MarketAdvisorGUI(QMainWindow):
             more = f" (+{len(uniq) - 5} more)" if len(uniq) > 5 else ""
             nudge.setText(
                 f"⚠ {len(uniq)} holding(s) missing avg cost ({sample}{more}) — "
-                f"TTP/scale-in gated. Settings → Cost basis paste "
+                f"TTP/scale-in gated. Settings → Brokers → Cost basis "
                 f"(e.g. Robinhood:SHIB=0.000012)."
             )
             nudge.setVisible(True)
@@ -17967,35 +18558,41 @@ class MarketAdvisorGUI(QMainWindow):
                 _intraday_desk = False
                 _dm_q = None
             _crypto_iv = self._interval_with_focus(broker_name, "interval_crypto", 45)
-            try:
-                # 1.46.11: a scan that cannot clear the fee bar (or BTC < 200d) only burns API
-                # calls — slow it to a heartbeat so shadow-book data keeps accruing.
-                import scoring as _sc_scan
-                _eq_scan = 0.0
+            _crypto_due = (
+                not _intraday_desk
+                and now - self.last_crypto_time[broker_name] >= _crypto_iv
+                and self._broker_supports(broker_name, "supports_crypto")
+            )
+            if _crypto_due:
                 try:
-                    _eq_scan = float(
-                        self.get_effective_balances(broker_name, prefer_cache=True)[0] or 0.0
-                    )
-                except Exception:
+                    # 1.46.11: a scan that cannot clear the fee bar (or BTC < 200d) only burns API
+                    # calls — slow it to a heartbeat so shadow-book data keeps accruing.
+                    import scoring as _sc_scan
                     _eq_scan = 0.0
-                # Cache-only: director_tick is the Qt thread. A cold BTC cache must
-                # not call Yahoo here (that froze clicks after the 1.46.11 install).
-                _futile, _futile_why = _sc_scan.crypto_scan_futile(
-                    broker_name, self.settings, equity=_eq_scan, cache_only=True,
-                )
-                try:
-                    import regime_daily as _rd_warm
-                    if str(_rd_warm.crypto_gate_status(self.settings).get("state") or "") == "unknown":
-                        _rd_warm.warm_btc_cache_async()
+                    try:
+                        _eq_scan = float(
+                            self.get_effective_balances(broker_name, prefer_cache=True)[0] or 0.0
+                        )
+                    except Exception:
+                        _eq_scan = 0.0
+                    # Cache-only: director_tick is the Qt thread. A cold BTC cache must
+                    # not call Yahoo here (that froze clicks after the 1.46.11 install).
+                    _futile, _futile_why = _sc_scan.crypto_scan_futile(
+                        broker_name, self.settings, equity=_eq_scan, cache_only=True,
+                    )
+                    try:
+                        import regime_daily as _rd_warm
+                        if str(_rd_warm.crypto_gate_status(self.settings).get("state") or "") == "unknown":
+                            _rd_warm.warm_btc_cache_async()
+                    except Exception:
+                        pass
+                    if _futile:
+                        _crypto_iv = max(
+                            float(_crypto_iv),
+                            float(self.settings.get("crypto_scan_idle_interval_sec", 1800) or 1800),
+                        )
                 except Exception:
                     pass
-                if _futile:
-                    _crypto_iv = max(
-                        float(_crypto_iv),
-                        float(self.settings.get("crypto_scan_idle_interval_sec", 1800) or 1800),
-                    )
-            except Exception:
-                pass
             if (
                 not _intraday_desk
                 and now - self.last_crypto_time[broker_name] >= _crypto_iv
@@ -18058,7 +18655,7 @@ class MarketAdvisorGUI(QMainWindow):
                     if need_intra:
                         try:
                             eq = float(
-                                (self.get_effective_balances(broker_name) or (0, 0, 0))[0]
+                                (self.get_effective_balances(broker_name, prefer_cache=True) or (0, 0, 0))[0]
                                 or 0
                             )
                         except Exception:
@@ -18574,7 +19171,7 @@ class MarketAdvisorGUI(QMainWindow):
                 try:
                     import desk_mode as _dm_arm
                     eq = float(
-                        (self.get_effective_balances(broker_name) or (0, 0, 0))[0] or 0
+                        (self.get_effective_balances(broker_name, prefer_cache=True) or (0, 0, 0))[0] or 0
                     )
                     ok_arm, why_arm = _dm_arm.intraday_can_arm_buys(
                         equity=eq, settings=self.settings, broker_name=broker_name,
@@ -18794,7 +19391,12 @@ class MarketAdvisorGUI(QMainWindow):
                     except Exception:
                         pass
         def _bg():
-            return self._load_holdings_for_view()
+            assets = self._load_holdings_for_view()
+            try:
+                self._maybe_sync_rh_pdt_count()
+            except Exception:
+                pass
+            return assets
 
         def _done(assets):
             assets = assets or []
@@ -18846,10 +19448,6 @@ class MarketAdvisorGUI(QMainWindow):
                 pass
             try:
                 self._maybe_blotter_reconcile(norm)
-            except Exception:
-                pass
-            try:
-                self._maybe_sync_rh_pdt_count()
             except Exception:
                 pass
             if getattr(self, "_boot_splash_waiting_holdings", False):
@@ -19396,7 +19994,7 @@ class MarketAdvisorGUI(QMainWindow):
             if _cost <= 0:
                 cost_item.setToolTip(
                     "Cost basis unknown — TTP/scale-in/ROI gated until avg cost is available "
-                    "(broker portfolio entry / journal / tracked / Settings → Cost basis paste)."
+                    "(broker portfolio entry / journal / tracked / Settings → Brokers → Cost basis)."
                 )
             self.portfolio_table.setItem(row, 3, cost_item)
             self._set_portfolio_mark_cols(row, shares, price, avg_cost=_cost)
@@ -20804,13 +21402,18 @@ class MarketAdvisorGUI(QMainWindow):
                     row["engine"] = task
             if "regime_ok" not in row:
                 try:
-                    from scoring import market_regime_ok, uses_btc_regime
+                    from scoring import market_regime_ok, cached_market_regime, uses_btc_regime
                     is_crypto = bool(row.get("is_crypto"))
                     use_btc = uses_btc_regime(row.get("ticker"), is_crypto)
-                    ok, why = market_regime_ok(is_crypto=use_btc)
-                    row["regime_ok"] = bool(ok)
-                    if not ok:
-                        row.setdefault("regime_why", why)
+                    verdict = (
+                        cached_market_regime(is_crypto=use_btc) if _on_ui_thread()
+                        else market_regime_ok(is_crypto=use_btc)
+                    )
+                    if verdict is not None:
+                        ok, why = verdict
+                        row["regime_ok"] = bool(ok)
+                        if not ok:
+                            row.setdefault("regime_why", why)
                 except Exception:
                     pass
             if row.get("action"):
@@ -21078,6 +21681,7 @@ class MarketAdvisorGUI(QMainWindow):
         runner = self.run_cycle_thread if auto_mode else self.run_thread
         rank = bool(buy_candidates is None and auto_mode)
         advisor_gate = auto_mode and bool(self.settings.get("advisor_ask_before_apply", True))
+        focus_clear_eq = None
         # Focus fast-path removed for micro books — Advisor rails must still run
         # (plan 1.42.35: no advisor_gate=False bypass when exclusive focus park is on).
         if advisor_gate and auto_mode:
@@ -21095,24 +21699,39 @@ class MarketAdvisorGUI(QMainWindow):
                     and bool(self.settings.get("advisor_focus_auto_apply", True))
                     and not park_on
                 ):
-                    from scoring import new_entry_clears_fees_ok
                     pool = filtered or []
-                    if do.focus_advisor_auto_clear(
-                        pool,
-                        self.cycle_broker_name,
-                        fee_clear_fn=new_entry_clears_fees_ok,
-                        known_cryptos=KNOWN_CRYPTOS,
-                        equity=combined_eq,
-                        settings=self.settings,
-                    ) and not any(bool(c.get("regime_caution")) for c in pool if isinstance(c, dict)):
-                        advisor_gate = False
+                    if not any(bool(c.get("regime_caution")) for c in pool if isinstance(c, dict)):
+                        focus_clear_eq = combined_eq
             except Exception:
                 pass
         # Pass advisor_gate positionally — run_thread only accepts unlock_queue_on_error=
         # as a keyword; advisor_gate=... raised TypeError on the UI thread and killed the app.
+        worker = self._bg_buy_batch_safe
+        if focus_clear_eq is not None:
+            # The fee check can reach Yahoo and the journal, so decide it on the worker.
+            clear_broker = self.cycle_broker_name
+
+            def _bg_focus_clear_buy_batch(cands, do_rank, gate):
+                try:
+                    import desk_orchestration as do
+                    from scoring import new_entry_clears_fees_ok
+                    if do.focus_advisor_auto_clear(
+                        cands or [],
+                        clear_broker,
+                        fee_clear_fn=new_entry_clears_fees_ok,
+                        known_cryptos=KNOWN_CRYPTOS,
+                        equity=focus_clear_eq,
+                        settings=self.settings,
+                    ):
+                        gate = False
+                except Exception:
+                    pass
+                return self._bg_buy_batch_safe(cands, do_rank, gate)
+
+            worker = _bg_focus_clear_buy_batch
         try:
             runner(
-                self._bg_buy_batch_safe,
+                worker,
                 lambda payload: self._on_buy_batch_done(
                     payload, auto_mode=auto_mode, table=table
                 ),
@@ -24193,8 +24812,8 @@ class MarketAdvisorGUI(QMainWindow):
         regime_reason = ""
         dd_paused = False
         try:
-            from scoring import market_regime_ok, get_drawdown_status
-            regime_ok, regime_reason = market_regime_ok(is_crypto=is_crypto)
+            from scoring import cached_market_regime, get_drawdown_status
+            regime_ok, regime_reason = cached_market_regime(is_crypto=is_crypto) or (True, "")
             bid = {
                 "Robinhood": "ROBINHOOD",
                 "Coinbase": "COINBASE",
@@ -24330,18 +24949,19 @@ class MarketAdvisorGUI(QMainWindow):
                     bid = {"Robinhood": "ROBINHOOD", "Coinbase": "COINBASE", "E*TRADE": "ETRADE"}.get(
                         broker, broker.upper()
                     )
-                    cap = _auto_cycle.capital_planner_snapshot(
+                    planner_kw = dict(
                         broker=broker,
                         ticker=tick,
                         price=float(lead.get("price") or 0),
                         score=float(lead.get("score") or 0),
                         equity=float(eq or 0),
                         buying_power=float(bp or 0),
-                        holdings=holdings,
+                        holdings=[dict(h) for h in holdings if isinstance(h, dict)],
                         posture=posture,
                         broker_id=bid,
-                        settings=self.settings,
+                        settings=dict(self.settings or {}),
                     )
+                    skip_kw = None
                     try:
                         sess = str(
                             (self.get_equity_session_info() or {}).get("label") or ""
@@ -24387,8 +25007,7 @@ class MarketAdvisorGUI(QMainWindow):
                                         break
                                 except Exception:
                                     pass
-                        cap = _auto_cycle.prefer_radar_skip_reason(
-                            cap,
+                        skip_kw = dict(
                             buying_power=bp,
                             equity=eq,
                             regime_caution=bool(lead.get("regime_caution")),
@@ -24398,15 +25017,52 @@ class MarketAdvisorGUI(QMainWindow):
                             session_label=sess,
                         )
                     except Exception:
-                        pass
-                    self._last_capital_planner = cap
-                    self.home_capital_lbl.setText(
-                        _auto_cycle.format_capital_planner_label(cap, money_fn=format_currency)
-                    )
+                        skip_kw = None
+                    self._schedule_capital_planner(planner_kw, skip_kw)
                 except Exception as e:
                     self.home_capital_lbl.setText(f"Capital planner: unavailable ({e})")
         except Exception as e:
             lbl.setText(f"Radar unavailable ({e})")
+
+    def _schedule_capital_planner(self, planner_kw, skip_kw):
+        """ATR and rotation preview can reach Yahoo — compute off the Qt thread."""
+        self._capital_planner_pending = (planner_kw, skip_kw)
+        if getattr(self, "_capital_planner_in_flight", False):
+            return
+        self._capital_planner_in_flight = True
+        self._capital_planner_pending = None
+
+        def work():
+            cap = _auto_cycle.capital_planner_snapshot(**planner_kw)
+            if skip_kw:
+                try:
+                    cap = _auto_cycle.prefer_radar_skip_reason(cap, **skip_kw)
+                except Exception:
+                    pass
+            return cap
+
+        def _next():
+            self._capital_planner_in_flight = False
+            pending = getattr(self, "_capital_planner_pending", None)
+            if pending:
+                self._schedule_capital_planner(*pending)
+
+        def done(cap):
+            try:
+                self._last_capital_planner = cap
+                self.home_capital_lbl.setText(
+                    _auto_cycle.format_capital_planner_label(cap, money_fn=format_currency)
+                )
+            except Exception as e:
+                self.home_capital_lbl.setText(f"Capital planner: unavailable ({e})")
+            _next()
+
+        def fail(err):
+            msg = str(err or "").split("\n", 1)[0]
+            self.home_capital_lbl.setText(f"Capital planner: unavailable ({msg})")
+            _next()
+
+        self._run_quiet_task(work, done, fail)
 
     def _crypto_on_scored(self, payload):
         opps, results, buy_candidates, dropped = self._unpack_scan_payload(payload)
@@ -24930,6 +25586,11 @@ class MarketAdvisorGUI(QMainWindow):
             if allow_fractional and not news_catalyst:
                 self._frac_noncatalyst_bump()
             pid = str(prop.get("id") or "").strip()
+            deferred = getattr(_ADVISOR_UI_DEFER, "items", None)
+            if deferred is not None:
+                if pid:
+                    deferred.append((pid, broker_name))
+                return prop
             if pid:
                 try:
                     self._schedule_advisor_ai_analysis(pid, broker_name)
@@ -25008,7 +25669,43 @@ class MarketAdvisorGUI(QMainWindow):
                 cooldown_sec=3600,
             )
             return
+        if getattr(self, "_news_catalyst_in_flight", False):
+            return
+        self._news_catalyst_in_flight = True
 
+        def work():
+            items = []
+            _ADVISOR_UI_DEFER.items = items
+            try:
+                self._bg_propose_news_catalysts(broker_name, equity, bp, max_day)
+            finally:
+                _ADVISOR_UI_DEFER.items = None
+            return items
+
+        def done(items):
+            self._news_catalyst_in_flight = False
+            for pid, bname in items or []:
+                try:
+                    self._schedule_advisor_ai_analysis(pid, bname)
+                except Exception as e:
+                    self.log_event(f"[Advisor AI] news catalyst schedule failed: {e}")
+            if items:
+                try:
+                    self._refresh_advisor_card()
+                    self.publish_monitor_status()
+                except Exception:
+                    pass
+
+        def fail(err):
+            self._news_catalyst_in_flight = False
+            msg = str(err or "").split("\n", 1)[0]
+            self._throttled_log(
+                "news_catalyst:bg_err", f"[NEWS CATALYST] Error: {msg}", cooldown_sec=1800,
+            )
+
+        self._run_quiet_task(work, done, fail)
+
+    def _bg_propose_news_catalysts(self, broker_name, equity, bp, max_day):
         try:
             import news_guard as ng
             rows = ng.discover_catalyst_megacaps(max_n=4, mega_only=False)
@@ -25219,16 +25916,7 @@ class MarketAdvisorGUI(QMainWindow):
                 pass
             pid = str(prop.get("id") or "").strip()
             if pid:
-                try:
-                    self._schedule_advisor_ai_analysis(pid, broker_name)
-                except Exception as e:
-                    self.log_event(f"[Advisor AI] news catalyst schedule failed: {e}")
-        if proposed:
-            try:
-                self._refresh_advisor_card()
-                self.publish_monitor_status()
-            except Exception:
-                pass
+                _ADVISOR_UI_DEFER.items.append((pid, broker_name))
 
     def _yahoo_tape_rows(self):
         """Most actives, day gainers, and day losers. Any listed name can show up."""
@@ -25383,37 +26071,6 @@ class MarketAdvisorGUI(QMainWindow):
             top_bar_btn_style("#E65100") if self.paper_mode else top_bar_btn_style("#1B5E20")
         )
 
-    def _toggle_advanced_settings(self):
-        """Show/hide Advanced knobs under Risk Posture."""
-        group = getattr(self, "advanced_settings_group", None)
-        btn = getattr(self, "advanced_settings_btn", None)
-        if group is None:
-            return
-        show = not group.isVisible()
-        group.setVisible(show)
-        if btn is not None:
-            btn.setText("Hide Advanced" if show else "Show Advanced…")
-
-    def _toggle_cost_basis_settings(self):
-        group = getattr(self, "cost_basis_group", None)
-        btn = getattr(self, "cost_basis_btn", None)
-        if group is None:
-            return
-        show = not group.isVisible()
-        group.setVisible(show)
-        if btn is not None:
-            btn.setText("Hide cost basis" if show else "Show cost basis paste…")
-
-    def _toggle_broker_posture_settings(self):
-        group = getattr(self, "broker_posture_group", None)
-        btn = getattr(self, "broker_posture_btn", None)
-        if group is None:
-            return
-        show = not group.isVisible()
-        group.setVisible(show)
-        if btn is not None:
-            btn.setText("Hide per-broker" if show else "Show per-broker…")
-
     def _on_desk_mode_changed(self, _index=None):
         self._refresh_desk_mode_settings_tip()
 
@@ -25458,26 +26115,6 @@ class MarketAdvisorGUI(QMainWindow):
             else:
                 gate.setText(why or "Intraday buys blocked — consolidate sleeve first.")
                 gate.setVisible(True)
-
-    def _toggle_discord_settings(self):
-        group = getattr(self, "discord_settings_group", None)
-        btn = getattr(self, "discord_settings_btn", None)
-        if group is None:
-            return
-        show = not group.isVisible()
-        group.setVisible(show)
-        if btn is not None:
-            btn.setText("Hide Discord" if show else "Show Discord…")
-
-    def _toggle_advisor_settings(self):
-        group = getattr(self, "advisor_settings_group", None)
-        btn = getattr(self, "advisor_settings_btn", None)
-        if group is None:
-            return
-        show = not group.isVisible()
-        group.setVisible(show)
-        if btn is not None:
-            btn.setText("Hide Desk Advisor" if show else "Show Desk Advisor…")
 
     def _update_discord_settings_summary(self):
         lbl = getattr(self, "discord_settings_summary_lbl", None)
@@ -26044,6 +26681,7 @@ class MarketAdvisorGUI(QMainWindow):
         except Exception:
             pass
         save_settings(self.settings)
+        self._ai_configured_cache = None
         self._update_discord_webhook_status()
         self._update_companion_monitor_status()
         self._start_web_monitor()
@@ -26053,6 +26691,8 @@ class MarketAdvisorGUI(QMainWindow):
         """Copy visible/filtered log only; disk fallback tails last N lines (never whole multi-MB file)."""
         text = ""
         if hasattr(self, "log_text_edit"):
+            self._on_log_view_shown()
+            self._flush_log_lines_ui()
             text = self.log_text_edit.toPlainText().strip()
         if not text:
             text = "\n".join(self._filtered_log_lines()).strip()
@@ -26068,6 +26708,8 @@ class MarketAdvisorGUI(QMainWindow):
         filename, _ = QFileDialog.getSaveFileName(self, "Save Log File", "activity_log.txt", "Text Files (*.txt);;All Files (*)")
         if filename:
             try:
+                self._on_log_view_shown()
+                self._flush_log_lines_ui()
                 text = self.log_text_edit.toPlainText() if hasattr(self, "log_text_edit") else ""
                 if not text:
                     text = "\n".join(self._filtered_log_lines())
@@ -26134,7 +26776,8 @@ class MarketAdvisorGUI(QMainWindow):
         else:
             self.spinner.stop()
             self.status_text.setText(message if message else "System Ready")
-        self.status_text.setStyleSheet(
+        _set_style(
+            self.status_text,
             f"font-size: {ui_px(14)}px; font-weight: 600; color: {tc['text']};"
         )
         # Avoid processEvents here — reentrancy during startup connect / theme paint
@@ -26423,8 +27066,10 @@ class MarketAdvisorGUI(QMainWindow):
 
         QApplication.instance().setStyleSheet(qss)
         if hasattr(self, 'at_status_frame'):
+            self._engine_banner_sig = None
             self._reset_autotrader_banner_style()
         self._style_combo_popups()
+        self._style_settings_screen()
         self._style_home_cards()
         if hasattr(self, "et_live_trading_chk"):
             tc_chk = theme_colors(self.dark_mode)
@@ -26506,6 +27151,8 @@ class MarketAdvisorGUI(QMainWindow):
 
 
 if __name__ == "__main__":
+    # Hand the GIL back to the Qt thread sooner while scans crunch in the background.
+    sys.setswitchinterval(0.002)
     app = QApplication(sys.argv)
     gui = MarketAdvisorGUI()
     gui.show()

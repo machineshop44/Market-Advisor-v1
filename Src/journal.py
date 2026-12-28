@@ -279,8 +279,8 @@ def log_decision(entry):
     Keys: timestamp, broker, ticker, action (BUY/SKIP/ROTATE_SKIP/SCALE_IN_SKIP/…), score,
     reason, regime_ok, posture, engine (optional).
     """
-    maybe_rotate_decision_journal()
-    prune_decision_journal_archives()
+    if maybe_rotate_decision_journal():
+        prune_decision_journal_archives()
     row = dict(entry)
     row.setdefault("timestamp", datetime.now().isoformat(timespec="seconds"))
     row.setdefault("kind", "decision")

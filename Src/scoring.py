@@ -2545,12 +2545,53 @@ def load_state():
         return False
 
 
-def _atr_pct(ticker, period=ATR_PERIOD):
+_ui_warm_lock = None
+_ui_warm_queue = {}
+_ui_warm_running = False
+
+
+def _warm_in_background(key, fn, *args, **kwargs):
+    """Refresh one market-data cache entry on a single daemon worker (deduped by key)."""
+    global _ui_warm_lock, _ui_warm_running
+    import threading
+    if _ui_warm_lock is None:
+        _ui_warm_lock = threading.Lock()
+    with _ui_warm_lock:
+        if key in _ui_warm_queue:
+            return
+        _ui_warm_queue[key] = (fn, args, kwargs)
+        if _ui_warm_running:
+            return
+        _ui_warm_running = True
+
+    def _drain():
+        global _ui_warm_running
+        while True:
+            with _ui_warm_lock:
+                if not _ui_warm_queue:
+                    _ui_warm_running = False
+                    return
+                k = next(iter(_ui_warm_queue))
+                f, a, kw = _ui_warm_queue[k]
+            try:
+                f(*a, **kw)
+            except Exception:
+                pass
+            with _ui_warm_lock:
+                _ui_warm_queue.pop(k, None)
+
+    threading.Thread(target=_drain, name="ma-ui-cache-warm", daemon=True).start()
+
+
+def _atr_pct(ticker, period=ATR_PERIOD, *, cache_only=False):
     """ATR(period) / last close on 60m bars — None when history is thin."""
     key = str(ticker or "").upper()
     cached = _atr_cache.get(key)
     if cached and (time.time() - cached[0]) < _ATR_CACHE_TTL:
         return cached[1]
+    if cache_only:
+        _warm_in_background(("atr", key), _atr_pct, ticker, period)
+        return cached[1] if cached else None
     atr_frac = None
     try:
         df = _get_yf().Ticker(_safe_ticker(ticker)).history(period="10d", interval="60m")
@@ -2574,7 +2615,7 @@ def _atr_pct(ticker, period=ATR_PERIOD):
     return atr_frac
 
 
-def get_stop_distance_pct(broker_id, ticker=None, asset_type="", *, for_sizing=False):
+def get_stop_distance_pct(broker_id, ticker=None, asset_type="", *, for_sizing=False, cache_only=False):
     """
     Hard-stop distance as a positive fraction (matches FEE_PROFILES / broker stop).
     When ticker is known, widen toward ATR (capped at 2× fee hard-stop) for both
@@ -2586,7 +2627,7 @@ def get_stop_distance_pct(broker_id, ticker=None, asset_type="", *, for_sizing=F
         return base
     # for_sizing unused for branching — exits and sizing share the same ATR widen rule
     _ = for_sizing
-    atr = _atr_pct(ticker)
+    atr = _atr_pct(ticker, cache_only=True) if cache_only else _atr_pct(ticker)
     if atr is None or atr <= 0:
         return base
     widened = max(base, float(atr) * ATR_SIZING_MULT)
@@ -2630,7 +2671,7 @@ def broker_day_loss_limit(broker_name_or_id, dollar_limit, settings=None, equity
     return lim
 
 
-def portfolio_heat_snapshot(broker_rows, settings=None, posture=None):
+def portfolio_heat_snapshot(broker_rows, settings=None, posture=None, *, cache_only=False):
     """
     Approx open risk $ / % to hard stop, BP headroom, DD pause, and session $-loss room.
 
@@ -2720,7 +2761,10 @@ def portfolio_heat_snapshot(broker_rows, settings=None, posture=None):
             if val <= 0:
                 continue
             asset_type = h.get("asset_type") or ""
-            stop_d = get_stop_distance_pct(bid, ticker=t, asset_type=asset_type)
+            if cache_only:
+                stop_d = get_stop_distance_pct(bid, ticker=t, asset_type=asset_type, cache_only=True)
+            else:
+                stop_d = get_stop_distance_pct(bid, ticker=t, asset_type=asset_type)
             risk_dollars += val * float(stop_d)
 
         bp_headroom = max(0.0, bp * util)
@@ -3737,6 +3781,19 @@ def _last_good_regime_vote(proxy):
     if age > REGIME_LAST_GOOD_TTL:
         return False, False, "last-good expired"
     return True, bool(lg["ok"]), f"last-good {lg.get('source', '?')}"
+
+
+def cached_market_regime(is_crypto=False):
+    """Last regime verdict without network; refreshes stale entries in the background.
+
+    For display and journaling on the Qt thread only. Returns (ok, reason) or None
+    while nothing has been measured yet.
+    """
+    key = bool(is_crypto)
+    hit = _market_regime_result_cache.get(key)
+    if not hit or time.time() - float(hit[0] or 0.0) >= _MARKET_REGIME_RESULT_TTL:
+        _warm_in_background(("regime", key), market_regime_ok, is_crypto=key)
+    return hit[1] if hit else None
 
 
 def market_regime_ok(is_crypto=False):

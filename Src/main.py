@@ -97,6 +97,8 @@ def _show_boot_tray(app, icon):
 
 
 def main():
+    # Hand the GIL back to the Qt thread sooner while scans crunch in the background.
+    sys.setswitchinterval(0.002)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
