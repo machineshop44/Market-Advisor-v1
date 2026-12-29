@@ -367,8 +367,8 @@ def load_settings():
         "advisor_ai_xai_live_research": True,
         "ollama_shadow_enabled": False,
         "ollama_shadow_url": "http://localhost:11434",
-        "ollama_shadow_model": "llama3.1:8b",
-        "ollama_shadow_timeout_sec": 120,
+        "ollama_shadow_model": "qwen3:8b, gemma3:12b, qwen3:14b",
+        "ollama_shadow_timeout_sec": 240,
         "desk_focus_mode": "auto",
         "desk_focus_broker": "",
         "focus_broker_scan_mult": 2.0,
@@ -469,6 +469,13 @@ def load_settings():
             defaults["et_overnight_hold_min_roi_pct"] = -3.5
     except (TypeError, ValueError):
         pass
+    # 1.46.18: move the untouched single-model Ollama comparison to the multi-model run.
+    if not defaults.get("_ollama_multi_14618"):
+        defaults["_ollama_multi_14618"] = True
+        if str(defaults.get("ollama_shadow_model") or "").strip() in ("", "llama3.1:8b"):
+            defaults["ollama_shadow_model"] = "qwen3:8b, gemma3:12b, qwen3:14b"
+        if defaults.get("ollama_shadow_timeout_sec") in (120, 120.0, "120"):
+            defaults["ollama_shadow_timeout_sec"] = 240
     if defaults.get("interval_crypto", 30) < 30: defaults["interval_crypto"] = 30
     if defaults.get("interval_penny", 60) < 60: defaults["interval_penny"] = 60
     if defaults.get("interval_core", 300) < 120: defaults["interval_core"] = 300
@@ -6901,6 +6908,15 @@ class MarketAdvisorGUI(QMainWindow):
         try:
             sess = self.get_equity_session_info() or {}
             ctx["equity_session_label"] = str(sess.get("label") or ctx.get("session") or "")
+            if broker_name == "Robinhood":
+                ctx["fractional_equity_ok"] = bool(
+                    _auto_cycle.order_session_flags(broker_name, sess).get("allow_fractional")
+                    and self.settings.get("allow_fractional_ttp_only", True)
+                )
+            elif broker_name == "E*TRADE":
+                ctx["fractional_equity_ok"] = bool(
+                    getattr(self.brokers.get(broker_name), "supports_fractional_equities", False)
+                )
         except Exception:
             pass
         return ctx
@@ -7012,6 +7028,10 @@ class MarketAdvisorGUI(QMainWindow):
         pid = str(proposal_id or "").strip()
         if not pid:
             return
+        # A second cycle can re-queue this proposal while its first review is still running.
+        inflight = self.__dict__.setdefault("_advisor_ai_inflight", set())
+        if pid in inflight:
+            return
 
         try:
             session_market = self._session_market_labels()
@@ -7019,6 +7039,12 @@ class MarketAdvisorGUI(QMainWindow):
             session_market = ("", "")
 
         def work():
+            try:
+                return review()
+            finally:
+                inflight.discard(pid)
+
+        def review():
             prop = aq.get(pid)
             if not prop or str(prop.get("status") or "") != "pending":
                 return None
@@ -7061,7 +7087,7 @@ class MarketAdvisorGUI(QMainWindow):
                 )
                 research = result.get("research") or {}
                 notes = research.get("notes") if isinstance(research, dict) else None
-                if notes and src in ("gemini", "openai", "xai"):
+                if notes and src.split("+")[0] in ("gemini", "groq", "openrouter", "openai", "xai"):
                     self.log_event(
                         f"[Advisor AI] {tick} research: "
                         + "; ".join(str(n) for n in notes[:4])
@@ -7388,7 +7414,12 @@ class MarketAdvisorGUI(QMainWindow):
                         except Exception:
                             pass
 
-        self.run_thread(work, done)
+        inflight.add(pid)
+        try:
+            self.run_thread(work, done)
+        except Exception:
+            inflight.discard(pid)
+            raise
 
     def _refresh_desk_health_local(self):
         try:
@@ -7571,9 +7602,9 @@ class MarketAdvisorGUI(QMainWindow):
             self.settings["ollama_shadow_url"] = ollama_shadow.normalize_url(
                 self.ollama_shadow_url_edit.text()
             )
-            self.settings["ollama_shadow_model"] = (
-                self.ollama_shadow_model_edit.text().strip() or ollama_shadow.DEFAULT_MODEL
-            )
+            self.settings["ollama_shadow_model"] = ", ".join(ollama_shadow.parse_models(
+                self.ollama_shadow_model_edit.text().strip() or ollama_shadow.DEFAULT_MODELS
+            ))
         # Clear legacy shared model override so it cannot poison Groq/OpenAI/etc.
         self.settings["advisor_ai_model"] = ""
         if hasattr(self, "advisor_ai_local_clear_chk"):
@@ -7714,6 +7745,7 @@ class MarketAdvisorGUI(QMainWindow):
 
         def work():
             try:
+                ollama_shadow.archive_previous_run()
                 return ollama_shadow.run_report()
             except Exception as e:
                 return f"Could not score the comparison: {e}"
@@ -7738,6 +7770,27 @@ class MarketAdvisorGUI(QMainWindow):
             dlg.exec_()
 
         self.run_thread(work, done)
+
+    def _restart_ollama_shadow(self):
+        import ollama_shadow
+
+        answer = QMessageBox.question(
+            self, "Restart comparison",
+            "Archive the current Ollama comparison and start a new one?",
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            dest = ollama_shadow.archive_log()
+        except OSError as e:
+            QMessageBox.warning(self, "Restart comparison", f"Could not archive the log: {e}")
+            return
+        msg = (
+            f"New comparison started. The old log is saved as {os.path.basename(dest)}."
+            if dest else "There is no comparison log to archive yet."
+        )
+        self.log_event(f"[Ollama] {msg}")
+        QMessageBox.information(self, "Restart comparison", msg)
 
     def _test_advisor_ai_connection(self):
         import desk_advisor_ai as dai
@@ -12289,9 +12342,11 @@ class MarketAdvisorGUI(QMainWindow):
         ollama_row.addWidget(self.ollama_shadow_url_edit, 1)
         ollama_row.addWidget(QLabel("Model:"))
         self.ollama_shadow_model_edit = QLineEdit(
-            str(self.settings.get("ollama_shadow_model") or "llama3.1:8b")
+            str(self.settings.get("ollama_shadow_model") or "qwen3:8b, gemma3:12b, qwen3:14b")
         )
-        self.ollama_shadow_model_edit.setToolTip("A model already pulled with `ollama pull <model>`.")
+        self.ollama_shadow_model_edit.setToolTip(
+            "One or more models, separated by commas. Each must already be pulled with `ollama pull <model>`."
+        )
         ollama_row.addWidget(self.ollama_shadow_model_edit, 1)
         self.ollama_shadow_report_btn = QPushButton("Score comparison")
         self.ollama_shadow_report_btn.setToolTip(
@@ -12299,6 +12354,12 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.ollama_shadow_report_btn.clicked.connect(self._show_ollama_shadow_report)
         ollama_row.addWidget(self.ollama_shadow_report_btn)
+        self.ollama_shadow_restart_btn = QPushButton("Restart comparison")
+        self.ollama_shadow_restart_btn.setToolTip(
+            "Archive the current comparison log and start a new one."
+        )
+        self.ollama_shadow_restart_btn.clicked.connect(self._restart_ollama_shadow)
+        ollama_row.addWidget(self.ollama_shadow_restart_btn)
         ai_cloud_lay.addLayout(ollama_row)
 
         advisor_outer.addWidget(self.advisor_ai_cloud_group)
@@ -13525,11 +13586,11 @@ class MarketAdvisorGUI(QMainWindow):
         c.addWidget(cloud_new)
         self.advisor_ai_cloud_group = cloud_new
         self._sync_advisor_ai_fields()
-        c = card(p, "Ollama comparison", "Logs a local model's verdicts beside the live Advisor. Never trades.")
+        c = card(p, "Ollama comparison", "Logs local models' verdicts beside the live Advisor. Never trades.")
         toggle(c, self.ollama_shadow_chk, "Shadow-compare Ollama on the same proposals")
         field(c, "Ollama URL", self.ollama_shadow_url_edit, stretch=True)
-        field(c, "Model", self.ollama_shadow_model_edit, stretch=True)
-        self._settings_buttons(c, self.ollama_shadow_report_btn)
+        field(c, "Models", self.ollama_shadow_model_edit, stretch=True)
+        self._settings_buttons(c, self.ollama_shadow_report_btn, self.ollama_shadow_restart_btn)
         c = card(p, "Broker focus")
         field(c, "Desk focus", self.desk_focus_mode_combo)
         field(c, "Manual focus broker", self.desk_focus_broker_combo)

@@ -59,9 +59,9 @@ Failed logins lock out after **5** attempts (~15 minutes). Use **Clear lockouts*
 
 Optional and off by default. Cloud keeps making every live advisor decision; Ollama judges the same proposals in the background and only writes a log.
 
-1. Pull a model on the PC running Ollama, e.g. `ollama pull llama3.1:8b`.
-2. Settings → **Show Desk Advisor…**, pick a cloud provider as Preferred AI, tick **Shadow-compare Ollama**, set the URL (default `http://localhost:11434`) and model, then **Save Configuration**.
-3. Each cloud-judged proposal appends one row to `Src/ollama_shadow.jsonl` with both verdicts, models, latency and errors.
+1. Pull the models on the PC running Ollama, e.g. `ollama pull qwen3:8b`.
+2. Settings → **Advisor**, pick a cloud provider as Preferred AI, tick **Shadow-compare Ollama**, set the URL (default `http://localhost:11434`) and one or more comma-separated models, then **Save Configuration**.
+3. Each cloud-judged proposal appends one row per Ollama model to `Src/ollama_shadow.jsonl` with both verdicts, models, latency and errors. **Restart comparison** archives the log and starts over.
 4. After at least 4 hours, click **Score comparison**, or run `python Src/ollama_shadow.py --horizon 4h --days 7`. The report is also saved to `Src/ollama_shadow_report.txt`.
 
 An approve earns the forward return minus the broker's round-trip fee; skip and wait earn 0. The provider with the higher total net return wins.

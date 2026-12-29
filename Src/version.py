@@ -14,7 +14,7 @@ APP_NAME_COMPACT = "MarketAdvisor"
 APP_TAGLINE = "Multi-Broker Quantitative Platform"
 
 # Current release
-__version__ = "1.46.17"
+__version__ = "1.46.18"
 
 # Optional human note (shown in About / logs — keep short)
 VERSION_NOTE = (
@@ -30,7 +30,8 @@ VERSION_NOTE = (
     "Home chips and broker rows wrap so Home fits the opening window; "
     "optional Ollama shadow comparison logs local verdicts beside cloud without touching orders; "
     "broker, Yahoo and monitor checks stay off the UI thread; Settings has a sidebar and grouped cards; "
-    "Portfolio Clear Dust closes leftover balances by exact quantity."
+    "Portfolio Clear Dust closes leftover balances by exact quantity; "
+    "Advisor holds approvals without a second opinion, retries empty AI replies, and compares several Ollama models."
 )
 
 

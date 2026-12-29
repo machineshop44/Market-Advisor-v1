@@ -81,7 +81,7 @@ def test_off_by_default_and_defaults():
     ex = json.load(open(os.path.join(ROOT, "Src", "settings.example.json"), encoding="utf-8"))
     assert ex["ollama_shadow_enabled"] is False
     assert ex["ollama_shadow_url"] == "http://localhost:11434"
-    assert ex["ollama_shadow_model"] == osh.DEFAULT_MODEL
+    assert ex["ollama_shadow_model"] == osh.DEFAULT_MODELS
     assert not osh.enabled({})
     assert osh.config({})["url"] == "http://localhost:11434"
 

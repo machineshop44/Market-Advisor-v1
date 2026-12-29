@@ -10,6 +10,7 @@ Src/ollama_shadow.jsonl
 Src/ollama_shadow_outcomes.json
 Src/ollama_shadow_outcomes.json.tmp
 Src/ollama_shadow_report.txt
+Src/ollama_shadow*.archive-*
 Src/decision_journal.jsonl
 Src/consecutive_loss_streak.json
 Src/pdt_day_trades.json

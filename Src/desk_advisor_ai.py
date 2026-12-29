@@ -37,7 +37,6 @@ _GROQ_MODEL_FALLBACKS = (
     "llama-3.1-8b-instant",
     "openai/gpt-oss-20b",
     "openai/gpt-oss-120b",
-    "llama-3.3-70b-versatile",
 )
 # OpenRouter :free catalog rotates — keep several current free ids.
 _DEFAULT_OPENROUTER_MODEL = "google/gemma-4-26b-a4b-it:free"
@@ -72,6 +71,30 @@ _last_gemini_model_used = ""
 _last_compat_model_used = ""
 # Per-thread record of cloud calls for the Ollama shadow comparison (None when off).
 _shadow_tls = threading.local()
+
+# Models and providers that recently failed, so each proposal doesn't repeat the same wait.
+_model_cooldown: dict[tuple[str, str], float] = {}
+_provider_cooldown: dict[str, tuple[float, str]] = {}
+_recent_verdicts: dict[tuple[str, str], dict] = {}
+_REUSE_VERDICT_SEC = 90 * 60.0
+
+
+def _model_resting(provider: str, model: str) -> bool:
+    return _model_cooldown.get((provider, model), 0.0) > time.time()
+
+
+def _rest_model(provider: str, model: str, seconds: float) -> None:
+    _model_cooldown[(provider, model)] = time.time() + seconds
+
+
+def _rest_provider_on_error(provider: str, err: str) -> None:
+    low = str(err or "").lower()
+    if "no credits" in low or (
+        provider in ("openai", "xai") and ("insufficient_quota" in low or "exceeded your current quota" in low)
+    ):
+        _provider_cooldown[provider] = (time.time() + 6 * 3600.0, err)
+    elif "empty response" in low or "response not json (empty)" in low:
+        _provider_cooldown[provider] = (time.time() + 15 * 60.0, err)
 
 
 def _note_model_used(model: str) -> None:
@@ -114,6 +137,9 @@ def reset_ai_budgets() -> None:
     """Test helper — clear all provider budget slots."""
     global _ai_call_times, _ai_day_key, _ai_day_count
     _ai_budgets.clear()
+    _model_cooldown.clear()
+    _provider_cooldown.clear()
+    _recent_verdicts.clear()
     _ai_call_times = []
     _ai_day_key = ""
     _ai_day_count = 0
@@ -435,6 +461,32 @@ def _with_retry_after(out: dict, proposal: dict | None = None, reasons: list | N
 _research_cache: dict[str, tuple[float, dict]] = {}
 _RESEARCH_TTL_SEC = 120.0
 
+# Share of a normal session's stock volume traded by this fraction of the session.
+_VOLUME_CURVE = ((0.0, 0.0), (0.08, 0.15), (0.25, 0.33), (0.5, 0.52), (0.75, 0.71), (0.92, 0.88), (1.0, 1.0))
+
+
+def _session_volume_share(bar_day, now=None) -> float:
+    """Fraction of the day's stock volume expected by now; 1.0 once that session is over."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = now or datetime.now(ZoneInfo("America/New_York"))
+    if bar_day != now.date():
+        return 1.0
+    try:
+        from market_calendar import regular_close_hour
+        close = float(regular_close_hour(bar_day))
+    except Exception:
+        close = 16.0
+    hour = now.hour + now.minute / 60.0
+    if hour >= close:
+        return 1.0
+    frac = max(0.0, (hour - 9.5) / max(1.0, close - 9.5))
+    for (x0, y0), (x1, y1) in zip(_VOLUME_CURVE, _VOLUME_CURVE[1:]):
+        if frac <= x1:
+            return y0 + (y1 - y0) * (frac - x0) / (x1 - x0)
+    return 1.0
+
 
 def build_research_pack(proposal: dict, context: dict | None = None) -> dict:
     """
@@ -490,13 +542,24 @@ def build_research_pack(proposal: dict, context: dict | None = None) -> dict:
                 chg5 = (closes[-1] / closes[0] - 1.0) * 100.0
                 pack["price_action"]["chg_5d_pct"] = round(chg5, 2)
                 pack["notes"].append(f"~5d change {chg5:+.1f}%")
-            if len(vols) >= 2 and vols[-2] > 0:
-                vratio = vols[-1] / vols[-2]
+            share = 1.0
+            if not is_crypto and len(vols) >= 2:
+                try:
+                    share = _session_volume_share(df.index[-1].date())
+                except Exception:
+                    share = 1.0
+            if len(vols) >= 2 and vols[-2] > 0 and share < 0.15:
+                pack["notes"].append("volume not judged yet (session just opened)")
+            elif len(vols) >= 2 and vols[-2] > 0:
+                vratio = vols[-1] / (vols[-2] * share)
+                basis = "pace vs prior day" if share < 1.0 else "vs prior day"
                 pack["price_action"]["vol_vs_prior"] = round(vratio, 2)
+                if share < 1.0:
+                    pack["price_action"]["vol_basis"] = "pace for this time of day"
                 if vratio >= 1.5:
-                    pack["notes"].append("volume elevated vs prior day")
+                    pack["notes"].append(f"volume elevated {basis}")
                 elif vratio <= 0.6:
-                    pack["notes"].append("volume light vs prior day")
+                    pack["notes"].append(f"volume light {basis}")
         else:
             pack["notes"].append("no recent daily bars")
     except Exception as e:
@@ -559,6 +622,32 @@ def build_research_pack(proposal: dict, context: dict | None = None) -> dict:
 
     _research_cache[tick] = (now, pack)
     return dict(pack)
+
+
+def _fractional_ticket(proposal: dict, context: dict | None) -> bool | None:
+    """Whether this stock ticket can be bought as a fraction. None when unknown."""
+    flag = (context or {}).get("fractional_equity_ok")
+    if flag is not None:
+        return bool(flag)
+    if proposal.get("allow_fractional") or proposal.get("news_catalyst"):
+        return True
+    return None
+
+
+def _unfundable_reason(proposal: dict, context: dict | None) -> str:
+    """A whole-share-only ticket whose single share costs more than the buying power."""
+    if _is_crypto_proposal(proposal) or _fractional_ticket(proposal, context) is not False:
+        return ""
+    if proposal.get("rotate_from"):
+        return ""
+    try:
+        price = float(proposal.get("price") or 0)
+        bp = float((context or {}).get("buying_power") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if price > 0 and bp > 0 and price > bp:
+        return f"1 share ~${price:.2f} is above ${bp:.2f} buying power and fractional buys are off"
+    return ""
 
 
 def local_analyze_proposal(proposal: dict, context: dict | None = None) -> dict:
@@ -639,9 +728,11 @@ def local_analyze_proposal(proposal: dict, context: dict | None = None) -> dict:
 
     if dd_pause and not any("drawdown" in r.lower() or "dd" in r.lower() for r in reasons_skip):
         reasons_skip.append(f"drawdown pause active ({ctx.get('dd_reason') or 'peak/day DD'})")
-    if price > 0 and max_sh > 0 and price > max_sh and "crypto" not in str(proposal.get("asset_type") or "").lower():
+    fractional = bool(_fractional_ticket(proposal, ctx)) and 0 < dollars < price
+    whole_only = not is_crypto_prop and not fractional
+    if whole_only and price > 0 and max_sh > 0 and price > max_sh:
         reasons_skip.append(f"${price:.2f}/share above affordable max ~${max_sh:.0f} on {broker}")
-    if price > 0 and bp > 0 and price > bp * 0.95 and "crypto" not in str(proposal.get("asset_type") or "").lower():
+    if whole_only and price > 0 and bp > 0 and price > bp * 0.95:
         reasons_skip.append(f"1 share ~${price:.0f} eats almost all ${bp:.0f} BP on {broker}")
     overnight = proposal.get("overnight") if isinstance(proposal.get("overnight"), dict) else None
     if overnight is not None:
@@ -788,7 +879,11 @@ def _extract_json_object(text: str) -> dict | None:
     m = re.search(r'"verdict"\s*:\s*"([A-Za-z_]+)"', text)
     if m:
         d = re.search(r'"detail"\s*:\s*"((?:[^"\\]|\\.)*)', text)
-        return {"verdict": m.group(1), "detail": (d.group(1) if d else "")[:500]}
+        b = re.search(r'"brief"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+        out = {"verdict": m.group(1), "detail": (d.group(1) if d else "")[:500]}
+        if b:
+            out["brief"] = b.group(1)[:500]
+        return out
     return None
 
 
@@ -801,8 +896,31 @@ def _proposal_prompt(
 ) -> str:
     ctx = context or {}
     tick = str(proposal.get("ticker") or "?").upper()
+    is_crypto = _is_crypto_proposal(proposal)
+    shown = {
+        k: v for k, v in proposal.items()
+        if not str(k).startswith(("ai_", "_")) and k not in ("created_at", "updated_at", "expires_at")
+    }
+    fractional = _fractional_ticket(proposal, ctx)
+    if fractional is not None and not is_crypto:
+        shown["allow_fractional"] = fractional
+    max_share = ctx.get("max_affordable_share_price")
+    if fractional and not is_crypto:
+        max_share = None
+    fee_pct = None
+    try:
+        from scoring import estimate_round_trip_fee_pct
+
+        asset = "cryptocurrency" if is_crypto else str(proposal.get("asset_type") or "stock")
+        fee_pct = round(float(estimate_round_trip_fee_pct(proposal.get("broker"), tick, asset)) * 100.0, 2)
+    except Exception:
+        fee_pct = None
     payload = {
-        "proposal": proposal,
+        "costs": {
+            "round_trip_fee_pct": fee_pct,
+            "note": "Estimated round-trip cost as a percent of this ticket. Use this number for fees.",
+        },
+        "proposal": shown,
         "book": {
             "buying_power": ctx.get("buying_power"),
             "deployable_bp": ctx.get("deployable_bp"),
@@ -818,7 +936,7 @@ def _proposal_prompt(
             "intraday_gate": ctx.get("intraday_gate"),
             "desk_home_line": ctx.get("desk_home_line"),
             "open_positions": ctx.get("open_positions"),
-            "max_affordable_share_price": ctx.get("max_affordable_share_price"),
+            "max_affordable_share_price": max_share,
             "small_book": ctx.get("small_book"),
             "engines": ctx.get("engines"),
             "regime": ctx.get("regime"),
@@ -859,6 +977,18 @@ def _proposal_prompt(
             "approve → retry_after_min 0. Integer minutes only."
         ),
     }
+    note = payload.pop("trader_note")
+    regime_line = (
+        "This is a crypto trade: judge it against the BTC/crypto regime. "
+        if is_crypto
+        else "This is a stock trade: judge it against the SPY/equity regime. The BTC/crypto "
+        "regime only matters for crypto-linked companies. "
+    )
+    if fractional and not is_crypto:
+        regime_line += "Fractional shares are allowed on this ticket, so a high share price is fundable. "
+    fee_line = (
+        f"Round-trip cost here is about {fee_pct:.2f}% of the ticket. " if fee_pct is not None else ""
+    )
     research_line = (
         "You may call web_search / x_search before deciding. "
         if live_research
@@ -870,6 +1000,9 @@ def _proposal_prompt(
         "crypto, and holds positions through the night rather than flattening daily. Costs "
         "decide most outcomes — prefer skip/wait unless the edge clearly beats round-trip "
         "fees, and treat overnight-session entries and bear-regime crypto as high-cost. "
+        + fee_line
+        + regime_line
+        + "Scanner score is a raw number, not a percent: 70+ is strong and 55-69 is marginal. "
         + research_line
         + "Judge the trade using proposal + book + app_research_pack"
         + (" + your live search" if live_research else "")
@@ -880,6 +1013,7 @@ def _proposal_prompt(
         '"retry_after_min":0}'
         " — brief must be your decision text (never echo schema instructions). "
         "retry_after_min REQUIRED on skip/wait (minutes before re-asking this ticker); 0 on approve."
+        f"\n\n{note}"
         f"\n\nData:\n{json.dumps(payload, default=str)[:7500]}"
     )
 
@@ -975,12 +1109,19 @@ def _call_gemini(api_key: str, model: str, prompt: str, timeout: float = 45.0) -
     headers = _gemini_headers(api_key)
     last_err: Exception | None = None
     tried: list[str] = []
-    for m in _pick_gemini_models(api_key, model):
+    order = _pick_gemini_models(api_key, model)
+    live = [m for m in order if not _model_resting("gemini", m)] or order
+    for m in live:
         tried.append(m)
         gen = {"temperature": 0.2, "maxOutputTokens": 1024}
-        if "2.5-flash" in m.lower():
+        low_m = m.lower()
+        if "2.5-flash" in low_m:
             # 2.5-flash thinking tokens count against maxOutputTokens and cut the JSON off.
             gen["thinkingConfig"] = {"thinkingBudget": 0}
+        elif re.search(r"gemini-[3-9]", low_m):
+            # Gemini 3+ cannot turn thinking off; keep it short and leave room for the JSON.
+            gen["thinkingConfig"] = {"thinkingLevel": "low"}
+            gen["maxOutputTokens"] = 4096
         body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen}
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -988,6 +1129,9 @@ def _call_gemini(api_key: str, model: str, prompt: str, timeout: float = 45.0) -
         )
         try:
             r = requests.post(url, headers=headers, json=body, timeout=timeout)
+            if getattr(r, "status_code", 200) == 400 and "thinkingLevel" in gen.get("thinkingConfig", {}):
+                gen.pop("thinkingConfig")
+                r = requests.post(url, headers=headers, json=body, timeout=timeout)
             r.raise_for_status()
             data = r.json()
             parts = (
@@ -995,11 +1139,12 @@ def _call_gemini(api_key: str, model: str, prompt: str, timeout: float = 45.0) -
             )[0].get("content", {}).get("parts") or []
             _last_gemini_model_used = m
             _note_model_used(m)
-            return str(parts[0].get("text") or "") if parts else ""
+            return "".join(str(p.get("text") or "") for p in parts if not p.get("thought"))
         except requests.HTTPError as e:
             last_err = e
             code = getattr(e.response, "status_code", None)
             if code in (404, 400):
+                _rest_model("gemini", m, 6 * 3600.0)
                 continue
             raise RuntimeError(_gemini_http_error_detail(e)) from e
         except Exception as e:
@@ -1101,6 +1246,7 @@ def list_openrouter_free_models(api_key: str = "", timeout: float = 20.0) -> lis
     ranked = sorted(
         ids,
         key=lambda x: (
+            1 if re.search(r"-vl|vision|coder|embed|ocr", x.lower()) else 0,
             0 if any(b in x.lower() for b in prefer_bits) else 1,
             len(x),
             x,
@@ -1158,7 +1304,17 @@ def _call_openai(
             {"role": "user", "content": prompt},
         ],
     }
-    r = requests.post(url, headers=headers, json=body, timeout=timeout)
+    # Reasoning models spend max_tokens thinking and then return empty content.
+    extra: dict[str, Any] = {}
+    if provider == "groq" and "gpt-oss" in str(model).lower():
+        extra = {"reasoning_effort": "low"}
+        body["max_tokens"] = 2048
+    elif provider == "openrouter":
+        extra = {"reasoning": {"effort": "low", "exclude": True}}
+        body["max_tokens"] = 2048
+    r = requests.post(url, headers=headers, json={**body, **extra}, timeout=timeout)
+    if extra and getattr(r, "status_code", 200) == 400:
+        r = requests.post(url, headers=headers, json=body, timeout=timeout)
     try:
         r.raise_for_status()
     except requests.HTTPError as e:
@@ -1185,8 +1341,10 @@ def _call_openai_compatible_with_fallbacks(
     last_err: Exception | None = None
     tried: list[str] = []
     chain = _openai_compatible_model_chain(provider, model, api_key=api_key)
+    chain = [m for m in chain if not _model_resting(provider, m)] or chain
     # Cap attempts so Test chain stays snappy
     max_try = 6 if provider == "openrouter" else 4
+    empties = 0
     for mid in chain[:max_try]:
         tried.append(mid)
         try:
@@ -1201,10 +1359,21 @@ def _call_openai_compatible_with_fallbacks(
             )
             _last_compat_model_used = mid
             _note_model_used(mid)
+            if not str(text or "").strip():
+                empties += 1
+                _rest_model(provider, mid, 20 * 60.0)
+                last_err = RuntimeError(f"empty response from {mid}")
+                if empties >= 2:
+                    break
+                continue
             return text
         except Exception as e:
             last_err = e
             msg = str(e).lower()
+            if any(x in msg for x in ("404", "does not exist", "model_not_found", "decommissioned", "not found")):
+                _rest_model(provider, mid, 6 * 3600.0)
+            elif any(x in msg for x in ("429", "rate limit", "too many")):
+                _rest_model(provider, mid, 60.0)
             if any(x in msg for x in ("401", "403", "invalid api", "incorrect api", "unauthorized")):
                 raise
             # OpenAI account empty credits — don't spam models
@@ -1228,6 +1397,7 @@ def _call_openai_compatible_with_fallbacks(
                     "does not exist",
                     "no such model",
                     "model_not_found",
+                    "decommissioned",
                     "no endpoints",
                     "unavailable",
                     "provider returned error",
@@ -1485,6 +1655,9 @@ def _cloud_ask_once(provider, settings, proposal, context, research):
     key = resolve_provider_api_key(provider, settings)
     if not key:
         return None, ""
+    rest = _provider_cooldown.get(provider)
+    if rest and rest[0] > time.time():
+        return None, f"{provider}: paused after earlier failure ({rest[1][:100]})"
     model = _model(settings, provider=provider)
     live_research = provider == "xai" and bool(
         (settings or {}).get("advisor_ai_xai_live_research", True)
@@ -1499,12 +1672,15 @@ def _cloud_ask_once(provider, settings, proposal, context, research):
             provider, key, model, prompt, live_research=live_research,
         )
     except Exception as e:
+        _rest_provider_on_error(provider, str(e))
         return None, f"{provider}: {str(e)[:120]}"
     _ai_budget_record(provider)
     parsed = _extract_json_object(raw)
     if not parsed:
         snippet = " ".join(str(raw or "").split())[:80]
-        return None, f"{provider}: response not JSON ({snippet or 'empty'})"
+        err = f"{provider}: response not JSON ({snippet or 'empty'})"
+        _rest_provider_on_error(provider, err)
+        return None, err
     verdict = _clamp_verdict(parsed.get("verdict"))
     detail = str(parsed.get("detail") or "")[:500]
     brief = _sanitize_ai_brief(
@@ -1523,7 +1699,7 @@ def _cloud_ask_once(provider, settings, proposal, context, research):
 def _apply_second_opinion(first, chain, settings, proposal, context, research, *, skip=()):
     """
     A cloud approve needs a different provider to agree. Skips and waits stay one call.
-    If every other key is down, the first approve stands.
+    If every other key is down, the approve is held. A one-key setup keeps its approve.
     """
     if first.get("verdict") != VERDICT_APPROVE:
         return first
@@ -1548,6 +1724,11 @@ def _apply_second_opinion(first, chain, settings, proposal, context, research, *
         if notes:
             note = f"{note} ({'; '.join(notes)[:120]})"
         first["detail"] = (f"{detail} · {note}" if detail else note)[:500]
+        # 12/29: Gemini overruled 7 of 8 Groq approves and all 7 lost after fees.
+        if len(chain) > 1:
+            first["verdict"] = VERDICT_WAIT
+            first["brief"] = f"Held: {asked} approved, but no second opinion was available."
+            first["retry_after_min"] = 30
         return first
     other = str(second.get("provider") or "")
     sv = str(second.get("verdict") or VERDICT_WAIT)
@@ -1562,6 +1743,52 @@ def _apply_second_opinion(first, chain, settings, proposal, context, research, *
         first["retry_after_min"] = second.get("retry_after_min")
     first["provider"] = f"{asked}+{other}"
     return first
+
+
+def _verdict_inputs(proposal: dict, context: dict | None) -> dict:
+    ctx = context or {}
+
+    def num(v):
+        try:
+            return float(v or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return {
+        "price": num(proposal.get("price")),
+        "score": num(proposal.get("score")),
+        "state": (
+            str(ctx.get("equity_session_label") or ctx.get("session") or ""),
+            bool(proposal.get("regime_caution")),
+            str(proposal.get("reason") or ""),
+            bool(proposal.get("overnight")),
+            tuple((ctx.get("regime") or {}).get(k) for k in ("equity_ok", "crypto_ok"))
+            if isinstance(ctx.get("regime"), dict) else (),
+        ),
+    }
+
+
+def _reuse_recent_verdict(key, proposal: dict, context: dict | None) -> dict | None:
+    """Repeat a recent cloud skip/wait when the setup has barely moved."""
+    prev = _recent_verdicts.get(key)
+    if not prev:
+        return None
+    age = time.time() - prev["at"]
+    cur = _verdict_inputs(proposal, context)
+    if (
+        age >= _REUSE_VERDICT_SEC
+        or cur["state"] != prev["state"]
+        or prev["price"] <= 0
+        or abs(cur["price"] / prev["price"] - 1.0) > 0.005
+        or abs(cur["score"] - prev["score"]) > 5.0
+    ):
+        _recent_verdicts.pop(key, None)
+        return None
+    out = dict(prev["out"])
+    out["detail"] = (f"Unchanged since {int(age // 60)}m ago · " + str(out.get("detail") or ""))[:500]
+    left = int((_REUSE_VERDICT_SEC - age) // 60)
+    out["retry_after_min"] = max(int(out.get("retry_after_min") or 0), min(30, left))
+    return _with_retry_after(out, proposal=proposal)
 
 
 def analyze_proposal(
@@ -1672,6 +1899,28 @@ def _analyze_proposal_live(
                 + " · small book — cloud will judge ≥90 equity"
             ).strip(" ·")[:500]
 
+    unfundable = _unfundable_reason(proposal, context)
+    if unfundable:
+        tick = str(proposal.get("ticker") or "?").upper()
+        return _with_retry_after(
+            {
+                "verdict": VERDICT_SKIP,
+                "brief": f"Skip {tick}: {unfundable}."[:420],
+                "detail": f"{unfundable} · cloud skipped (unaffordable)",
+                "source": "local",
+                "ok": True,
+                "retry_after_min": 60,
+            },
+            proposal=proposal,
+        )
+
+    reuse_key = (str(proposal.get("broker") or ""), str(proposal.get("ticker") or "").upper())
+    reuse_on = bool(proposal.get("id")) and not news_cat
+    if reuse_on:
+        reused = _reuse_recent_verdict(reuse_key, proposal, context)
+        if reused is not None:
+            return reused
+
     research = build_research_pack(proposal, context)
     chain = cloud_provider_chain(settings)
     if not chain:
@@ -1697,7 +1946,7 @@ def _analyze_proposal_live(
         result = _apply_second_opinion(
             result, chain, settings, proposal, context, research, skip=tried,
         )
-        return _with_retry_after(
+        out = _with_retry_after(
             {
                 "verdict": result["verdict"],
                 "brief": result["brief"],
@@ -1712,6 +1961,14 @@ def _analyze_proposal_live(
             },
             proposal=proposal,
         )
+        if reuse_on:
+            if out["verdict"] == VERDICT_APPROVE or "2nd opinion unavailable" in out["detail"]:
+                _recent_verdicts.pop(reuse_key, None)
+            else:
+                _recent_verdicts[reuse_key] = {
+                    "at": time.time(), "out": dict(out), **_verdict_inputs(proposal, context),
+                }
+        return out
 
     out = local_analyze_proposal(proposal, context)
     out["source"] = "local_fallback"
@@ -1804,6 +2061,8 @@ def test_connection(settings: dict | None) -> dict:
     chain = cloud_provider_chain(settings)
     if not chain:
         return {"ok": False, "error": "No cloud API keys found for the failover chain."}
+    _provider_cooldown.clear()
+    _model_cooldown.clear()
     prompt = 'Reply JSON only: {"verdict":"wait","brief":"AI connection OK","detail":"test"}'
     results: list[dict] = []
     for provider in chain:

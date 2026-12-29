@@ -544,7 +544,7 @@ def test_second_opinion_skips_on_a_wait(monkeypatch):
     assert out["source"] == "gemini"
 
 
-def test_approve_stands_when_no_other_advisor_is_up(monkeypatch):
+def test_approve_is_held_when_no_other_advisor_is_up(monkeypatch):
     dai.reset_ai_budgets()
 
     def gemini(*_a, **_k):
@@ -556,7 +556,7 @@ def test_approve_stands_when_no_other_advisor_is_up(monkeypatch):
     monkeypatch.setattr(dai, "_call_gemini", gemini)
     monkeypatch.setattr(dai, "_call_groq", groq)
     out = dai.analyze_proposal(_second_prop(), {"buying_power": 40.0}, _second_settings())
-    assert out["verdict"] == "approve"
+    assert out["verdict"] == "wait"
     assert out["source"] == "gemini"
     assert "2nd opinion unavailable" in str(out.get("detail") or "")
 

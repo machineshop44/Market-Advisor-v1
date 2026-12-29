@@ -25,7 +25,10 @@ import requests
 
 DEFAULT_URL = "http://localhost:11434"
 DEFAULT_MODEL = "llama3.1:8b"
-DEFAULT_TIMEOUT_SEC = 120.0
+DEFAULT_MODELS = "qwen3:8b, gemma3:12b, qwen3:14b"
+DEFAULT_TIMEOUT_SEC = 240.0
+MAX_MODELS = 6
+RUN_TAG = "1.46.18"
 LOG_NAME = "ollama_shadow.jsonl"
 OUTCOMES_NAME = "ollama_shadow_outcomes.json"
 REPORT_NAME = "ollama_shadow_report.txt"
@@ -45,7 +48,7 @@ VERDICT_SCHEMA = {
     "required": ["verdict", "brief", "detail", "retry_after_min"],
 }
 
-_MAX_QUEUED = 16
+_MAX_QUEUED = 24
 _MAX_DROPPED = 500
 _queue: "queue.Queue[dict]" = queue.Queue(maxsize=_MAX_QUEUED)
 _dropped: list[dict] = []
@@ -54,6 +57,9 @@ _file_lock = threading.Lock()
 _score_lock = threading.Lock()
 _worker: threading.Thread | None = None
 _pending = 0
+_missing: dict[tuple[str, str], float] = {}
+_MISSING_RETRY_SEC = 1800.0
+_run_checked: set[str] = set()
 
 
 def _data_dir() -> str:
@@ -88,15 +94,28 @@ def normalize_url(url: str | None) -> str:
     return u
 
 
+def parse_models(raw: Any) -> list[str]:
+    """Comma-separated Ollama model names, in order, without duplicates."""
+    parts = raw if isinstance(raw, (list, tuple)) else str(raw or "").replace(";", ",").replace("\n", ",").split(",")
+    out: list[str] = []
+    for part in parts:
+        name = str(part or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out[:MAX_MODELS] or [DEFAULT_MODEL]
+
+
 def config(settings: dict | None) -> dict:
     s = settings or {}
     try:
         timeout = float(s.get("ollama_shadow_timeout_sec") or DEFAULT_TIMEOUT_SEC)
     except (TypeError, ValueError):
         timeout = DEFAULT_TIMEOUT_SEC
+    models = parse_models(s.get("ollama_shadow_model"))
     return {
         "url": normalize_url(s.get("ollama_shadow_url")),
-        "model": str(s.get("ollama_shadow_model") or "").strip() or DEFAULT_MODEL,
+        "model": models[0],
+        "models": models,
         "timeout": max(5.0, min(600.0, timeout)),
     }
 
@@ -141,7 +160,7 @@ def ask_ollama(prompt: str, cfg: dict) -> dict:
         "stream": False,
         "format": VERDICT_SCHEMA,
         "think": False,
-        "keep_alive": "30m",
+        "keep_alive": cfg.get("keep_alive", "30m"),
         "options": {"temperature": 0.2, "num_predict": 1024, "num_ctx": 8192},
         "messages": [
             {"role": "system", "content": "Reply with JSON only. No markdown."},
@@ -229,6 +248,12 @@ def submit(
     if not enabled(settings) or not calls:
         return False
     cfg = config(settings)
+    if LOG_FILE not in _run_checked:
+        _run_checked.add(LOG_FILE)
+        try:
+            archive_previous_run(LOG_FILE)
+        except OSError:
+            pass
     cloud = _cloud_side(cloud_result or {}, calls)
     first = next((c for c in calls if c.get("verdict")), None)
     prompt = str((first or {}).get("prompt") or "")
@@ -254,18 +279,22 @@ def submit(
         "dollars": _num(prop.get("dollars")),
         "same_prompt": same_prompt,
         "cloud": cloud,
+        "run": RUN_TAG,
     }
     job = {"row": row, "prompt": prompt, "cfg": cfg, "queued": time.monotonic(), "path": LOG_FILE}
     with _state_lock:
         try:
             _queue.put_nowait(job)
         except queue.Full:
-            if len(_dropped) < _MAX_DROPPED:
-                row["ollama"] = {
-                    "provider": "ollama", "model": cfg["model"], "verdict": None,
+            for model in cfg["models"]:
+                if len(_dropped) >= _MAX_DROPPED:
+                    break
+                lost = _model_row(row, model, cfg)
+                lost["ollama"] = {
+                    "provider": "ollama", "model": model, "verdict": None,
                     "latency_ms": None, "error": "dropped: shadow queue full",
                 }
-                _dropped.append({"row": row, "path": LOG_FILE})
+                _dropped.append({"row": lost, "path": LOG_FILE})
             return False
         _pending += 1
         _ensure_worker()
@@ -279,15 +308,57 @@ def _ensure_worker() -> None:
         _worker.start()
 
 
+def _model_row(row: dict, model: str, cfg: dict) -> dict:
+    if len(cfg.get("models") or [model]) <= 1:
+        return row
+    return {**row, "id": f"{row['id']}-{model}", "group": row["id"]}
+
+
+def _run_batch(jobs: list[dict]) -> None:
+    """Judge a batch one model at a time so Ollama loads each model once."""
+    models: list[str] = []
+    for job in jobs:
+        for m in job["cfg"].get("models") or [job["cfg"]["model"]]:
+            if m not in models:
+                models.append(m)
+    for model in models:
+        for job in jobs:
+            cfg = job["cfg"]
+            wanted = cfg.get("models") or [cfg["model"]]
+            if model not in wanted:
+                continue
+            row = _model_row(job["row"], model, cfg)
+            row["ollama_queue_ms"] = int((time.monotonic() - job["queued"]) * 1000)
+            key = (cfg["url"], model)
+            if len(wanted) > 1 and _missing.get(key, 0.0) > time.monotonic():
+                row["ollama"] = {
+                    "provider": "ollama", "model": model, "verdict": None,
+                    "latency_ms": None, "error": f"model '{model}' not found",
+                }
+            else:
+                one = {**cfg, "model": model}
+                if len(wanted) > 1:
+                    one["keep_alive"] = "2m"
+                row["ollama"] = ask_ollama(job["prompt"], one)
+                err = str(row["ollama"].get("error") or "").lower()
+                if "not found" in err and "model" in err:
+                    _missing[key] = time.monotonic() + _MISSING_RETRY_SEC
+                if len(wanted) > 1:
+                    row["ollama"]["model"] = model
+            _append(job["path"], row)
+
+
 def _run_worker() -> None:
     global _pending
     while True:
-        job = _queue.get()
+        jobs = [_queue.get()]
+        while len(jobs) < 8:
+            try:
+                jobs.append(_queue.get_nowait())
+            except queue.Empty:
+                break
         try:
-            row = job["row"]
-            row["ollama_queue_ms"] = int((time.monotonic() - job["queued"]) * 1000)
-            row["ollama"] = ask_ollama(job["prompt"], job["cfg"])
-            _append(job["path"], row)
+            _run_batch(jobs)
             with _state_lock:
                 dropped = list(_dropped)
                 _dropped.clear()
@@ -297,8 +368,36 @@ def _run_worker() -> None:
             pass
         finally:
             with _state_lock:
-                _pending -= 1
-            _queue.task_done()
+                _pending -= len(jobs)
+            for _ in jobs:
+                _queue.task_done()
+
+
+def archive_log(path: str | None = None) -> str:
+    """Move the current comparison aside so a new run starts empty. Returns the archive path."""
+    path = path or LOG_FILE
+    with _score_lock, _file_lock:
+        if not os.path.isfile(path):
+            return ""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stem, ext = os.path.splitext(path)
+        dest = f"{stem}.archive-{stamp}{ext}"
+        os.replace(path, dest)
+        for name in (OUTCOMES_NAME, REPORT_NAME):
+            side = _sibling(path, name)
+            if os.path.isfile(side):
+                s, e = os.path.splitext(side)
+                os.replace(side, f"{s}.archive-{stamp}{e}")
+        return dest
+
+
+def archive_previous_run(path: str | None = None) -> str:
+    """Start fresh once when the log on disk came from an older comparison run."""
+    path = path or LOG_FILE
+    rows = read_rows(path)
+    if rows and all(r.get("run") != RUN_TAG for r in rows):
+        return archive_log(path)
+    return ""
 
 
 def wait_idle(timeout: float = 10.0) -> bool:
@@ -553,7 +652,12 @@ def score(
 
     def errors(side: str) -> dict:
         counts: dict[str, int] = {}
+        seen: set[str] = set()
         for r in rows:
+            if side == "cloud" and r.get("group"):
+                if r["group"] in seen:
+                    continue
+                seen.add(r["group"])
             err = str((r.get(side) or {}).get("error") or "")
             if err:
                 key = err[:80]
@@ -565,6 +669,30 @@ def score(
         for r, oc in items:
             buckets.setdefault(key_fn(r), []).append((r, oc))
         return {k: _compare(v, horizon) for k, v in sorted(buckets.items())}
+
+    models: dict[str, dict] = {}
+    for r in rows:
+        m = str((r.get("ollama") or {}).get("model") or "?")
+        models.setdefault(m, {"rows": [], "items": []})["rows"].append(r)
+    for r, oc in items:
+        models[str(r["ollama"].get("model") or "?")]["items"].append((r, oc))
+    per_model = {}
+    for m, d in models.items():
+        mp = [r for r in d["rows"] if _paired(r)]
+        answered = [r for r in d["rows"] if (r.get("ollama") or {}).get("verdict") in VERDICTS]
+        per_model[m] = {
+            "rows": len(d["rows"]),
+            "paired": len(mp),
+            "failures": len(d["rows"]) - len(answered),
+            "approve_rate": (
+                sum(1 for r in answered if r["ollama"]["verdict"] == "approve") / len(answered)
+            ) if answered else None,
+            "agreement": (
+                sum(1 for r in mp if r["cloud"]["verdict"] == r["ollama"]["verdict"]) / len(mp)
+            ) if mp else None,
+            "latency": _latency([r["ollama"].get("latency_ms") for r in answered]),
+            "compare": _compare(d["items"], horizon),
+        }
 
     agree = sum(1 for r in paired if r["cloud"]["verdict"] == r["ollama"]["verdict"])
     disagree = [(r, oc) for r, oc in items if (r["cloud"]["verdict"] == "approve") != (r["ollama"]["verdict"] == "approve")]
@@ -584,6 +712,7 @@ def score(
         "by_broker": group(lambda r: f"{r.get('broker')} {'crypto' if r.get('is_crypto') else 'stock'}"),
         "by_cloud_provider": group(lambda r: str(r["cloud"].get("provider"))),
         "by_ollama_model": group(lambda r: str(r["ollama"].get("model"))),
+        "models": per_model,
         "latency": {
             "cloud": _latency([r["cloud"].get("latency_ms") for r in paired]),
             "cloud_first": _latency([r["cloud"].get("first_latency_ms") for r in paired]),
@@ -591,7 +720,9 @@ def score(
         },
         "errors": {"cloud": errors("cloud"), "ollama": errors("ollama")},
         "cloud_failover_errors": sum(
-            len(r["cloud"].get("errors") or []) for r in rows if (r.get("cloud") or {}).get("verdict")
+            len(c.get("errors") or [])
+            for c in {str(r.get("group") or r.get("id")): r.get("cloud") or {} for r in rows}.values()
+            if c.get("verdict")
         ),
     }
 
@@ -609,6 +740,9 @@ def format_report(res: dict) -> str:
     if not res["rows"]:
         lines.append(f"No rows yet in {res['log']}.")
         return "\n".join(lines)
+    models = res.get("models") or {}
+    if len(models) > 1:
+        return _format_models_report(res, lines)
     ov = res["overall"]
     winner = {"cloud": "Cloud", "ollama": "Ollama", "tie": "Tie", "none": "Not enough data"}[ov["winner"]]
     lines.append(f"Overall winner: {winner}")
@@ -672,6 +806,66 @@ def format_report(res: dict) -> str:
         "Approve earns the forward return minus round-trip fees; skip and wait earn 0. "
         "Total net sums that across scored proposals. Accuracy counts an approve when net > 0 "
         "and a skip/wait otherwise."
+    )
+    lines.append(f"Log: {res['log']}")
+    return "\n".join(lines)
+
+
+def _format_models_report(res: dict, lines: list[str]) -> str:
+    models = res["models"]
+    scored = {m: d for m, d in models.items() if d["compare"]["cloud"]["n"]}
+    if scored:
+        best = max(scored, key=lambda m: scored[m]["compare"]["diff"])
+        bc = scored[best]["compare"]
+        if bc["winner"] == "ollama":
+            lines.append(f"Overall winner: {best}")
+        elif bc["winner"] == "tie":
+            lines.append(f"Overall winner: Tie between Cloud and {best}")
+        else:
+            lines.append(f"Overall winner: Cloud (closest Ollama model: {best})")
+    else:
+        lines.append("Overall winner: Not enough data")
+    lines.append(
+        f"Rows {res['rows']} · scored {res['scored']} · "
+        f"waiting for market data {res['pending']} · unscorable {res['unscorable']}"
+    )
+    lines.append("")
+    width = max(12, *(len(m) for m in models)) + 2
+
+    def share(v):
+        return "n/a" if v is None else f"{v * 100:.0f}%"
+
+    lines.append(
+        f"{'model':{width}}{'scored':>7}{'approves':>9}{'agree':>7}{'ollama net':>12}"
+        f"{'cloud net':>11}{'accuracy':>10}{'median':>8}{'failed':>8}"
+    )
+    for m, d in sorted(models.items(), key=lambda kv: -kv[1]["compare"]["diff"]):
+        c = d["compare"]
+        n = c["cloud"]["n"]
+        lines.append(
+            f"{m:{width}}{n:>7}{share(d['approve_rate']):>9}{share(d['agreement']):>7}"
+            f"{_pct(c['ollama']['total_net'] if n else None):>12}"
+            f"{_pct(c['cloud']['total_net'] if n else None):>11}"
+            f"{share(c['ollama']['accuracy'] if n else None):>10}"
+            f"{_ms(d['latency']['median_ms']):>8}{d['failures']:>8}"
+        )
+    lat = res["latency"]
+    lines.append("")
+    lines.append(
+        f"Cloud latency median/p90: {_ms(lat['cloud']['median_ms'])}/{_ms(lat['cloud']['p90_ms'])} "
+        f"(first call {_ms(lat['cloud_first']['median_ms'])})"
+    )
+    for side in ("cloud", "ollama"):
+        errs = res["errors"][side]
+        lines.append(f"{side} failures: {sum(errs.values())}")
+        for msg, n in list(errs.items())[:6]:
+            lines.append(f"  {n}× {msg}")
+    if res["cloud_failover_errors"]:
+        lines.append(f"Cloud call errors recovered by failover: {res['cloud_failover_errors']}")
+    lines.append("")
+    lines.append(
+        "Each model is compared with cloud on the proposals that model answered. "
+        "Approve earns the forward return minus round-trip fees; skip and wait earn 0."
     )
     lines.append(f"Log: {res['log']}")
     return "\n".join(lines)
