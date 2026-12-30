@@ -13,7 +13,7 @@ import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
+import com.google.android.material.button.MaterialButton
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -59,17 +59,23 @@ class EtradeAuthActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val submit = Button(this).apply {
+        val submit = MaterialButton(this).apply {
+            isAllCaps = false
+            cornerRadius = (10 * resources.displayMetrics.density).toInt()
             text = getString(R.string.reauth_complete)
             setOnClickListener { deliver(codeInput.text?.toString().orEmpty()) }
         }
-        val reload = Button(this).apply {
+        val reload = MaterialButton(this).apply {
+            isAllCaps = false
+            cornerRadius = (10 * resources.displayMetrics.density).toInt()
             text = getString(R.string.reauth_web_reload)
             // The authorize URL carries a one-time request token (~5 min); reloading a used or
             // expired one shows the same error page forever. Ask MainActivity for a fresh one.
             setOnClickListener { restart() }
         }
-        val browser = Button(this).apply {
+        val browser = MaterialButton(this).apply {
+            isAllCaps = false
+            cornerRadius = (10 * resources.displayMetrics.density).toInt()
             text = getString(R.string.reauth_web_browser)
             setOnClickListener { openInBrowser() }
         }

@@ -5822,8 +5822,11 @@ class MarketAdvisorGUI(QMainWindow):
             "allowed_cidrs": str(self.settings.get("monitor_allowed_cidrs") or "").strip(),
         }
 
+        endpoint_cfg = self._companion_endpoint_cfg()
+
         def _bg():
             monitor.stop_monitor()
+            monitor.set_companion_endpoints(None)
             ok, msg = monitor.start_monitor(**start_kwargs)
             fp = monitor.get_cert_fingerprint() if ok else ""
             pub = ""
@@ -5831,6 +5834,13 @@ class MarketAdvisorGUI(QMainWindow):
                 pub = companion_qr.detect_public_ip()
             except Exception:
                 pub = ""
+            if ok:
+                try:
+                    monitor.set_companion_endpoints(
+                        companion_qr.companion_endpoints(**endpoint_cfg, detected_public=pub)
+                    )
+                except Exception:
+                    pass
             return {"ok": bool(ok), "msg": msg or "", "fp": fp or "", "gen": gen, "public_ip": pub}
 
         task = BackgroundTask(_bg)
@@ -5845,6 +5855,40 @@ class MarketAdvisorGUI(QMainWindow):
         )
         self.active_threads.append(task)
         task.start()
+
+    def _companion_endpoint_cfg(self) -> dict:
+        return {
+            "host": self.settings.get("monitor_host", "127.0.0.1") or "127.0.0.1",
+            "port": int(self.settings.get("monitor_port", 8791)),
+            "public_host": str(self.settings.get("monitor_public_host") or ""),
+            "restricted": bool(str(self.settings.get("monitor_allowed_cidrs") or "").strip()),
+        }
+
+    def _refresh_companion_endpoints(self, now: float) -> None:
+        """Keep the phone's home/away addresses current when the public IP changes."""
+        last = float(getattr(self, "_companion_endpoints_at", 0.0) or 0.0)
+        if not last:
+            self._companion_endpoints_at = now
+            return
+        if now - last < 900.0:
+            return
+        self._companion_endpoints_at = now
+        cfg = self._companion_endpoint_cfg()
+        gen = getattr(self, "_monitor_start_gen", 0)
+
+        def work():
+            pub = companion_qr.detect_public_ip() or ""
+            return pub, companion_qr.companion_endpoints(**cfg, detected_public=pub)
+
+        def done(res):
+            pub, eps = res
+            if gen != getattr(self, "_monitor_start_gen", 0):
+                return
+            if pub:
+                self._last_detected_public_ip = pub
+            monitor.set_companion_endpoints(eps)
+
+        self._run_quiet_task(work, done, lambda _e: None)
 
     def _ensure_web_monitor_alive(self, now=None):
         """If Companion monitor should be up but is dead/zombie, restart it."""
@@ -5876,6 +5920,10 @@ class MarketAdvisorGUI(QMainWindow):
             return
         self._monitor_probe_at = now
         self._monitor_probe_in_flight = True
+        try:
+            self._refresh_companion_endpoints(now)
+        except Exception:
+            pass
         gen = getattr(self, "_monitor_start_gen", 0)
 
         def work():
@@ -6281,8 +6329,7 @@ class MarketAdvisorGUI(QMainWindow):
 
         note = QLabel(
             "Scan with Market Advisor Companion (contains password). "
-            "Default host is your public/away IP so the phone works at work. "
-            "Switch to Home Wi‑Fi only when you are on the same LAN."
+            "The phone saves both the home and away addresses and switches between them."
         )
         note.setWordWrap(True)
         note.setStyleSheet(f"color: {tc['muted']}; font-size: {ui_px(12)}px;")
@@ -6339,13 +6386,22 @@ class MarketAdvisorGUI(QMainWindow):
         def _regen():
             lan = _host_from_combo()
             u, u_user, u_pwd, u_fp, *_ = self._companion_setup_fields_from_settings(lan_ip=lan)
+            alt = ""
+            if bind_all:
+                eps = companion_qr.companion_endpoints(
+                    **self._companion_endpoint_cfg(),
+                    detected_public=str(getattr(self, "_last_detected_public_ip", "") or ""),
+                )
+                is_home = u in eps["home"] or companion_qr._is_private_ipv4(lan or "")
+                other = eps["away"] if is_home else eps["home"]
+                alt = next((x for x in other if x != u), "")
             try:
-                payload = companion_qr.encode_setup_payload(u, u_user, u_pwd, u_fp)
+                payload = companion_qr.encode_setup_payload(u, u_user, u_pwd, u_fp, alt_url=alt)
                 png = companion_qr.qr_png_bytes(payload)
             except Exception as e:
                 QMessageBox.warning(self, "Setup QR", f"Could not build QR: {e}")
                 return
-            url_lbl.setText(u)
+            url_lbl.setText(f"{u}\nAlso saved: {alt}" if alt else u)
             pm = QPixmap()
             pm.loadFromData(png)
             qr_lbl.setPixmap(
@@ -14002,8 +14058,8 @@ class MarketAdvisorGUI(QMainWindow):
             bool(self.settings.get("companion_qr_prefer_public", True))
         )
         self.companion_qr_public_chk.setToolTip(
-            "ON: Show setup QR encodes the public/away URL (needed off home Wi‑Fi). "
-            "OFF: QR encodes the LAN IP (same Wi‑Fi only)."
+            "Which address the setup QR lists first. The phone saves both the home "
+            "and away addresses and switches between them automatically."
         )
         away_row.addWidget(self.companion_qr_public_chk)
         root.addLayout(away_row)

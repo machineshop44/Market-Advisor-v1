@@ -2,11 +2,12 @@ package com.marketadvisor.companion
 
 import android.util.Base64
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.GZIPInputStream
+import javax.net.ssl.SSLSocketFactory
 import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -210,6 +211,7 @@ object MonitorApi {
         val radar: List<RadarHit> = emptyList(),
         val capitalLine: String = "",
         val traderDigest: String = "",
+        val endpoints: List<String> = emptyList(),
     )
 
     data class ExitBlocked(
@@ -259,18 +261,16 @@ object MonitorApi {
                 if (chain.isNullOrEmpty()) throw CertificateException("Empty certificate chain")
                 val leaf = chain[0]
                 val got = TlsPin.normalize(TlsPin.certFingerprint(leaf))
-                if (expected.isNotBlank() && got == expected) return
+                if (expected.isNotBlank()) {
+                    if (got == expected) return
+                    // Hostname checks are off while pinned, so only the pinned cert is accepted.
+                    throw CertificateException("TLS fingerprint mismatch. Expected pin from PC Settings.")
+                }
                 try {
                     defaultTm.checkServerTrusted(chain, authType)
                 } catch (e: CertificateException) {
-                    if (expected.isBlank()) {
-                        throw CertificateException(
-                            "Untrusted TLS cert. Paste the PC fingerprint into Companion Settings.",
-                            e,
-                        )
-                    }
                     throw CertificateException(
-                        "TLS fingerprint mismatch. Expected pin from PC Settings.",
+                        "Untrusted TLS cert. Paste the PC fingerprint into Companion Settings.",
                         e,
                     )
                 }
@@ -278,20 +278,35 @@ object MonitorApi {
         }
     }
 
+    private var cachedPin: String? = null
+    private var cachedFactory: SSLSocketFactory? = null
+
+    @Synchronized
+    private fun socketFactory(pinFp: String): SSLSocketFactory {
+        val pin = TlsPin.normalize(pinFp)
+        cachedFactory?.let { if (cachedPin == pin) return it }
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(null, arrayOf<TrustManager>(pinnedTrustManager(pin)), null)
+        cachedPin = pin
+        cachedFactory = ctx.socketFactory
+        return ctx.socketFactory
+    }
+
     private fun open(url: String, user: String, pass: String, method: String, pinFp: String): HttpURLConnection {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 10000
-            readTimeout = 10000
+            connectTimeout = 8000
+            readTimeout = 15000
+            useCaches = false
+            instanceFollowRedirects = false
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Cache-Control", "no-store")
+            setRequestProperty("Accept-Encoding", "identity")
+            setRequestProperty("X-MA-Accept", "gzip")
             authHeader(user, pass)?.let { setRequestProperty("Authorization", it) }
         }
         if (conn is HttpsURLConnection) {
-            val tm = pinnedTrustManager(pinFp)
-            val ctx = SSLContext.getInstance("TLS")
-            ctx.init(null, arrayOf<TrustManager>(tm), null)
-            conn.sslSocketFactory = ctx.socketFactory
+            conn.sslSocketFactory = socketFactory(pinFp)
             conn.hostnameVerifier = HostnameVerifier { _, _ -> pinFp.isNotBlank() }
         }
         return conn
@@ -299,35 +314,24 @@ object MonitorApi {
 
     private fun mapConnectError(e: Exception): Nothing {
         if (e is MonitorApiException) throw e
-        when (e) {
-            is CertificateException,
-            is SSLHandshakeException,
-            is SSLPeerUnverifiedException,
-            -> throw MonitorApiException(
+        val chain = generateSequence<Throwable>(e) { it.cause }.take(8).toList()
+        val pinProblem = chain.any { it is CertificateException || it is SSLPeerUnverifiedException } ||
+            (e is SSLHandshakeException && (e.message ?: "").lowercase().let {
+                it.contains("fingerprint") || it.contains("certificat") || it.contains("trust anchor")
+            })
+        if (pinProblem) {
+            throw MonitorApiException(
                 "TLS fingerprint mismatch. Rescan the PC setup QR to renew the pin.",
                 kind = MonitorApiException.KIND_TLS,
             )
-            is ConnectException,
-            is SocketTimeoutException,
-            is UnknownHostException,
-            -> throw MonitorApiException(
-                e.message ?: "Cannot reach Market Advisor.",
-                kind = MonitorApiException.KIND_NETWORK,
-            )
-            else -> {
-                val msg = (e.message ?: "").lowercase()
-                val tlsish = msg.contains("trust") || msg.contains("fingerprint") ||
-                    msg.contains("certificat") || msg.contains("ssl")
-                throw MonitorApiException(
-                    if (tlsish) {
-                        "TLS fingerprint mismatch. Rescan the PC setup QR to renew the pin."
-                    } else {
-                        e.message ?: e.javaClass.simpleName
-                    },
-                    kind = if (tlsish) MonitorApiException.KIND_TLS else MonitorApiException.KIND_NETWORK,
-                )
-            }
         }
+        val msg = when (e) {
+            is SocketTimeoutException -> "Market Advisor did not answer in time."
+            is ConnectException -> "Could not connect to Market Advisor."
+            is UnknownHostException -> "Could not find the Market Advisor address."
+            else -> e.message ?: e.javaClass.simpleName
+        }
+        throw MonitorApiException(msg, kind = MonitorApiException.KIND_NETWORK)
     }
 
     private fun execute(conn: HttpURLConnection): Pair<Int, String> {
@@ -336,12 +340,15 @@ object MonitorApi {
             code to readBody(conn, code)
         } catch (e: Exception) {
             mapConnectError(e)
+        } finally {
+            conn.disconnect()
         }
     }
 
     private fun readBody(conn: HttpURLConnection, code: Int): String {
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        return stream?.let { BufferedReader(InputStreamReader(it)).readText() } ?: ""
+        val stream: InputStream = (if (code in 200..299) conn.inputStream else conn.errorStream) ?: return ""
+        val body = if (conn.contentEncoding.equals("gzip", ignoreCase = true)) GZIPInputStream(stream) else stream
+        return body.use { it.readBytes().toString(Charsets.UTF_8) }
     }
 
     private fun parseErrorMessage(text: String, code: Int): Pair<String, Int?> {
@@ -408,14 +415,27 @@ object MonitorApi {
         )
     }
 
-    fun fetchStatus(baseUrl: String, user: String, pass: String, pinFp: String): Status {
-        val conn = open("${baseUrl.trimEnd('/')}/api/status", user, pass, "GET", pinFp)
+    fun fetchStatus(
+        baseUrl: String, user: String, pass: String, pinFp: String,
+        connectMs: Int = 8000, readMs: Int = 15000,
+    ): Status {
+        val conn = try {
+            open("${baseUrl.trimEnd('/')}/api/status", user, pass, "GET", pinFp)
+        } catch (e: Exception) {
+            mapConnectError(e)
+        }
+        conn.connectTimeout = connectMs
+        conn.readTimeout = readMs
         val (code, text) = execute(conn)
         if (code !in 200..299) {
             val (msg, lockout) = parseErrorMessage(text, code)
             throw MonitorApiException(msg, httpCode = code, lockoutSeconds = lockout)
         }
-        val json = JSONObject(text)
+        val json = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            throw MonitorApiException("Unexpected reply from Market Advisor.", kind = MonitorApiException.KIND_NETWORK)
+        }
         val autos = mutableMapOf<String, Boolean>()
         val autoObj = json.optJSONObject("auto_trader")
         if (autoObj != null) {
@@ -781,6 +801,12 @@ object MonitorApi {
             radar = radar,
             capitalLine = capitalLine,
             traderDigest = traderDigest,
+            endpoints = json.optJSONObject("companion_endpoints")?.let { ep ->
+                listOf("home", "away").flatMap { kind ->
+                    val arr = ep.optJSONArray(kind) ?: return@flatMap emptyList<String>()
+                    (0 until arr.length()).map { arr.optString(it, "") }.filter { it.isNotBlank() }
+                }
+            } ?: emptyList(),
         )
     }
 

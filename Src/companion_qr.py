@@ -185,6 +185,62 @@ def companion_base_url(
     return f"{scheme}://{h}:{int(port)}/"
 
 
+def _is_vpn_ipv4(ip: str) -> bool:
+    """Tailscale / CGNAT range."""
+    if not _looks_like_ipv4(ip):
+        return False
+    a, b = (int(x) for x in ip.split(".")[:2])
+    return a == 100 and 64 <= b <= 127
+
+
+def companion_endpoints(
+    host: str,
+    port: int,
+    *,
+    public_host: str = "",
+    detected_public: str = "",
+    lan_ips: list[str] | None = None,
+    restricted: bool = False,
+) -> dict[str, list[str]]:
+    """Home and away URLs the phone can switch between. Empty unless bound to all interfaces."""
+    out: dict[str, list[str]] = {"home": [], "away": []}
+    if (host or "").strip() not in ("0.0.0.0", "::", "*"):
+        return out
+
+    def add(kind: str, h: str) -> None:
+        h = normalize_reachable_host(h)
+        if not h:
+            return
+        url = f"https://{h}:{int(port)}/"
+        if url not in out[kind]:
+            out[kind].append(url)
+
+    if lan_ips is None:
+        ips = list_lan_ips()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                primary = s.getsockname()[0]
+            ips = [primary] + [ip for ip in ips if ip != primary]
+        except Exception:
+            pass
+    else:
+        ips = list(lan_ips)
+    saved = normalize_reachable_host(public_host)
+    if saved:
+        add("home" if _is_private_ipv4(saved) else "away", saved)
+    for ip in ips:
+        if _is_private_ipv4(ip):
+            add("home", ip)
+        elif _is_vpn_ipv4(ip):
+            add("away", ip)
+    if detected_public and not restricted:
+        add("away", detected_public)
+    out["home"] = out["home"][:3]
+    out["away"] = out["away"][:3]
+    return out
+
+
 def encode_setup_payload(
     url: str,
     username: str = "",
@@ -192,6 +248,7 @@ def encode_setup_payload(
     fingerprint: str = "",
     *,
     as_json: bool = False,
+    alt_url: str = "",
 ) -> str:
     """Build a versioned companion setup string (URI by default)."""
     url = (url or "").strip()
@@ -209,6 +266,8 @@ def encode_setup_payload(
             data["pass"] = pwd
         if fp:
             data["fp"] = fp
+        if alt_url:
+            data["alt"] = alt_url.strip()
         return json.dumps(data, separators=(",", ":"))
 
     params: list[tuple[str, str]] = [("url", url)]
@@ -218,6 +277,8 @@ def encode_setup_payload(
         params.append(("pass", pwd))
     if fp:
         params.append(("fp", fp))
+    if alt_url:
+        params.append(("alt", alt_url.strip()))
     # quote_via=quote keeps : / in url value readable but still safe
     qs = urlencode(params, quote_via=quote)
     return f"{SCHEME}://v{PAYLOAD_VERSION}?{qs}"

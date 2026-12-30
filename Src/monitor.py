@@ -9,6 +9,7 @@ Serves a status dashboard + JSON API (default :8791).
 - Optional authenticated POST /api/halt for Panic Halt All.
 No buy/sell endpoints.
 """
+import gzip
 import hmac
 import ipaddress
 import json
@@ -117,6 +118,15 @@ def get_status() -> dict:
         snap["tls"] = bool(_tls_enabled)
         snap["cert_fingerprint"] = _cert_fingerprint
         return snap
+
+
+_companion_endpoints: dict = {}
+
+
+def set_companion_endpoints(endpoints: dict | None) -> None:
+    """Home/away URLs handed to an authenticated companion so it can switch networks."""
+    global _companion_endpoints
+    _companion_endpoints = dict(endpoints or {})
 
 
 def get_cert_fingerprint() -> str:
@@ -1376,9 +1386,20 @@ class _Handler(BaseHTTPRequestHandler):
             if _weak_password:
                 warns.append("Monitor password is weak — set a 12+ character random password.")
             st["net_warning"] = " ".join(warns)
+            if _companion_endpoints and _auth_user and _tls_enabled:
+                st["companion_endpoints"] = _companion_endpoints
             body = json.dumps(st).encode("utf-8")
+            # Only the companion opts in, so scripts that advertise gzip keep plain JSON.
+            gz = (
+                len(body) > 1024
+                and (self.headers.get("X-MA-Accept") or "").lower() == "gzip"
+            )
+            if gz:
+                body = gzip.compress(body, compresslevel=5)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            if gz:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

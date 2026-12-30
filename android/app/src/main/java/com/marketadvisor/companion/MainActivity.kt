@@ -3,9 +3,12 @@ package com.marketadvisor.companion
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import android.widget.EditText
 import android.widget.TextView
@@ -18,6 +21,7 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.marketadvisor.companion.databinding.ActivityMainBinding
 import com.marketadvisor.companion.databinding.ItemBrokerArmBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,6 +38,11 @@ class MainActivity : AppCompatActivity() {
     private var syncingUi = false
     private var tlsRenewShown = false
     private var statusEpoch = 0L
+    private var page = 0
+    private var companionVersion = ""
+    private var failures = 0
+    private var lastGoodAt = 0L
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
     /** Broker whose confirm dialog is open — poll must not overwrite that switch mid-tap. */
     private var dialogBroker: String? = null
     private val moneyFmt: NumberFormat = NumberFormat.getCurrencyInstance(Locale.US)
@@ -93,8 +102,15 @@ class MainActivity : AppCompatActivity() {
         } catch (_: PackageManager.NameNotFoundException) {
             "—"
         }
-        binding.versionLabel.text = getString(R.string.version_label, versionName) +
-            " · " + getString(R.string.compat_note)
+        companionVersion = getString(R.string.version_label, versionName)
+        title = "${getString(R.string.app_title)} · $companionVersion"
+        binding.versionLabel.text = companionVersion
+        binding.footerVersion.text = "${getString(R.string.app_title)} · $companionVersion"
+        binding.setupVersion.text = "${getString(R.string.app_title)} · $companionVersion"
+        binding.swipe.setColorSchemeColors(ContextCompat.getColor(this, R.color.accent_hover))
+        binding.swipe.setProgressBackgroundColorSchemeColor(ContextCompat.getColor(this, R.color.panel))
+        pages().forEachIndexed { i, (tab, _) -> tab.setOnClickListener { showPage(i) } }
+        showPage(savedInstanceState?.getInt(STATE_PAGE) ?: 0)
 
         brokerRows = listOf(
             BrokerRow("Robinhood", binding.rowRobinhood),
@@ -134,11 +150,34 @@ class MainActivity : AppCompatActivity() {
         updateSetupOverlay()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_PAGE, page)
+    }
+
+    private fun pages(): List<Pair<TextView, View>> = listOf(
+        binding.tabHome to binding.pageHome,
+        binding.tabPortfolio to binding.pagePortfolio,
+        binding.tabAdvisor to binding.pageAdvisor,
+        binding.tabJournal to binding.pageJournal,
+    )
+
+    private fun showPage(index: Int) {
+        val all = pages()
+        page = index.coerceIn(0, all.lastIndex)
+        all.forEachIndexed { i, (tab, body) ->
+            tab.isSelected = i == page
+            body.visibility = if (i == page) View.VISIBLE else View.GONE
+        }
+        binding.mainScroll.scrollTo(0, 0)
+    }
+
     override fun onResume() {
         super.onResume()
         updateSetupOverlay()
         if (!needsSetup()) {
             ReauthPollWorker.schedule(this)
+            watchNetwork()
             startPolling()
         } else {
             pollJob?.cancel()
@@ -150,6 +189,36 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         pollJob?.cancel()
         pollJob = null
+        netCallback?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        }
+        netCallback = null
+    }
+
+    /** Reconnect right away when the phone moves between Wi-Fi and cellular. */
+    private fun watchNetwork() {
+        if (netCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            private var current: Network? = cm.activeNetwork
+
+            override fun onAvailable(network: Network) {
+                if (network == current) return
+                current = network
+                runOnUiThread {
+                    if (netCallback !== this) return@runOnUiThread
+                    failures = 0
+                    setLink("Switching network", R.color.warn)
+                    refreshStatus(force = true)
+                    startPolling()
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (network == current) current = null
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) netCallback = cb
     }
 
     private fun needsSetup(): Boolean {
@@ -193,7 +262,7 @@ class MainActivity : AppCompatActivity() {
                     refreshStatus()
                     refreshJob?.join()
                 }
-                delay(3000)
+                delay(if (failures in 1..2) 1000 else 3000)
             }
         }
     }
@@ -217,26 +286,14 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun markMetricsStale() {
-        fun stamp(tv: TextView) {
-            val t = tv.text?.toString().orEmpty()
-            if (t.isBlank() || t == "—") {
-                tv.text = "—"
-            } else if (!t.contains("stale", ignoreCase = true)) {
-                tv.text = "$t (stale)"
-            }
-        }
-        stamp(binding.metricEquity)
-        stamp(binding.metricCash)
-        stamp(binding.metricPnl)
-        stamp(binding.metricStops)
-        stamp(binding.metricClusters)
-        stamp(binding.metricRisk)
-        stamp(binding.metricShadow)
-        stamp(binding.policyLine)
-        stamp(binding.walkForwardLine)
-        stamp(binding.recentTradesLine)
-        stamp(binding.activityLogLine)
+    private fun setContentStale(stale: Boolean) {
+        binding.contentColumn.alpha = if (stale) 0.55f else 1f
+    }
+
+    private fun setLink(label: String, colorRes: Int) {
+        val color = ContextCompat.getColor(this, colorRes)
+        binding.linkPill.text = "● $label"
+        binding.linkPill.setTextColor(color)
     }
 
     private fun brokerBalanceLine(bal: MonitorApi.BrokerBalance?): String {
@@ -329,8 +386,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun formatHoldings(rows: List<MonitorApi.Holding>): String {
-        if (rows.isEmpty()) return "Holdings: none published"
-        return "Holdings:\n" + rows.take(12).joinToString("\n") { h ->
+        if (rows.isEmpty()) return "No holdings published"
+        return rows.take(12).joinToString("\n") { h ->
             val cost = if (h.cost > 0) String.format(Locale.US, "cost $%.2f", h.cost) else "cost ?"
             val act = h.action.trim().let { if (it.isBlank()) "" else " · $it" }
             String.format(Locale.US, "%s · %s · %s sh · %s%s", h.ticker, h.broker.ifBlank { "?" }, trimQty(h.shares), cost, act)
@@ -342,10 +399,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun formatRadar(hits: List<MonitorApi.RadarHit>): String {
-        if (hits.isEmpty()) return "Radar: empty"
-        return "Radar: " + hits.take(6).joinToString(" · ") { h ->
-            val eng = h.engine.trim().let { if (it.isBlank()) "" else " $it" }
-            "${h.ticker}$eng ${h.score.toInt()}"
+        if (hits.isEmpty()) return "Nothing on the radar"
+        return hits.take(6).joinToString("\n") { h ->
+            val eng = h.engine.trim().let { if (it.isBlank()) "" else " · $it" }
+            "${h.ticker}$eng · score ${h.score.toInt()}"
         }
     }
 
@@ -378,24 +435,25 @@ class MainActivity : AppCompatActivity() {
                 prior.cancel()
                 runCatching { prior.join() }
             }
-            val url = Prefs.baseUrl(this@MainActivity)
-            val user = Prefs.username(this@MainActivity)
-            val pass = Prefs.password(this@MainActivity)
-            val pin = Prefs.fingerprint(this@MainActivity)
             try {
                 val status = withContext(Dispatchers.IO) {
-                    MonitorApi.fetchStatus(url, user, pass, pin)
+                    LinkRouter.fetchStatus(applicationContext)
                 }
                 // Stale: a newer local control happened while this request was in flight.
                 if (launchEpoch != statusEpoch) return@launch
+                failures = 0
+                lastGoodAt = SystemClock.elapsedRealtime()
+                setLink("Connected · ${LinkRouter.label(Prefs.activeUrl(this@MainActivity))}", R.color.ok)
+                setContentStale(false)
                 val tlsBit = if (status.tls) "HTTPS" else "HTTP"
                 val controlsBit = if (status.controlsEnabled) "controls on" else "read-only"
                 val haltBit = if (status.halted) " · HALTED" else ""
                 val updatedBit = if (status.updatedAt.isNotBlank()) " · ${status.updatedAt}" else ""
                 val deskVer = status.version.ifBlank { status.app }.trim()
-                val deskBit = if (deskVer.isNotBlank()) " · desk $deskVer" else ""
+                binding.versionLabel.text =
+                    if (deskVer.isNotBlank()) "$companionVersion · Desk $deskVer" else companionVersion
                 binding.statusLine.text =
-                    "$tlsBit · ${status.mode.ifBlank { "—" }} · ${status.market.ifBlank { "—" }} · $controlsBit$haltBit$deskBit$updatedBit"
+                    "${status.mode.ifBlank { "—" }} · ${status.market.ifBlank { "—" }} · $controlsBit · $tlsBit$haltBit$updatedBit"
                 if (status.exitBlocked.isEmpty()) {
                     binding.exitBlockedLine.visibility = View.GONE
                     binding.exitBlockedLine.text = ""
@@ -419,12 +477,8 @@ class MainActivity : AppCompatActivity() {
                 binding.radarLine.text = formatRadar(status.radar)
                 binding.capitalLine.text = status.capitalLine.ifBlank { "Capital: —" }
                 val digest = status.traderDigest.trim()
-                if (digest.isBlank()) {
-                    binding.traderLine.visibility = View.GONE
-                } else {
-                    binding.traderLine.visibility = View.VISIBLE
-                    binding.traderLine.text = digest.take(700)
-                }
+                binding.traderCard.visibility = if (digest.isBlank()) View.GONE else View.VISIBLE
+                binding.traderLine.text = digest.take(700)
                 binding.metricEquity.text = money(status.combinedEquity)
                 binding.metricCash.text = money(status.combinedCash)
                 binding.metricPnl.text = money(status.combinedPnl)
@@ -609,11 +663,16 @@ class MainActivity : AppCompatActivity() {
                 val adv = status.advisor
                 val advPending = adv.pending.firstOrNull()
                 advisorTopId = advPending?.id?.trim().orEmpty()
+                binding.tabAdvisor.text = if (adv.count > 0) {
+                    "${getString(R.string.tab_advisor)} ${adv.count}"
+                } else {
+                    getString(R.string.tab_advisor)
+                }
                 binding.advisorLine.text = if (adv.pending.isEmpty()) {
-                    "Advisor: no pending proposals"
+                    "No pending proposals"
                 } else {
                     val lines = mutableListOf(
-                        "Advisor: ${adv.count} pending",
+                        "${adv.count} pending",
                     )
                     adv.pending.forEach { p ->
                         val tag = p.aiVerdict.trim().uppercase(Locale.US)
@@ -701,8 +760,18 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 syncingUi = false
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (launchEpoch != statusEpoch) return@launch
+                failures += 1
+                val transient = e !is MonitorApiException || e.kind == MonitorApiException.KIND_NETWORK
+                val recentlyGood = lastGoodAt > 0 && SystemClock.elapsedRealtime() - lastGoodAt < 25_000
+                if (transient && failures < 3 && recentlyGood) {
+                    setLink("Reconnecting", R.color.warn)
+                    return@launch
+                }
+                setLink("Offline", R.color.danger)
                 val detail = when (e) {
                     is MonitorApiException -> {
                         val lock = e.lockoutSeconds
@@ -734,7 +803,7 @@ class MainActivity : AppCompatActivity() {
                     if (isTls) R.string.tls_pin_renew_hint else R.string.controls_hint_offline,
                 )
                 if (isTls) showTlsRenewDialog()
-                markMetricsStale()
+                setContentStale(true)
                 syncingUi = true
                 val linkDown = getString(R.string.link_down_broker_detail)
                 for (row in brokerRows) {
@@ -806,7 +875,7 @@ class MainActivity : AppCompatActivity() {
     private fun postEodRun() {
         lifecycleScope.launch {
             statusEpoch += 1
-            val url = Prefs.baseUrl(this@MainActivity)
+            val url = Prefs.activeUrl(this@MainActivity)
             val user = Prefs.username(this@MainActivity)
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
@@ -826,7 +895,7 @@ class MainActivity : AppCompatActivity() {
     private fun postAdvisorApprove() {
         lifecycleScope.launch {
             statusEpoch += 1
-            val url = Prefs.baseUrl(this@MainActivity)
+            val url = Prefs.activeUrl(this@MainActivity)
             val user = Prefs.username(this@MainActivity)
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
@@ -847,7 +916,7 @@ class MainActivity : AppCompatActivity() {
     private fun postAdvisorReject() {
         lifecycleScope.launch {
             statusEpoch += 1
-            val url = Prefs.baseUrl(this@MainActivity)
+            val url = Prefs.activeUrl(this@MainActivity)
             val user = Prefs.username(this@MainActivity)
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
@@ -866,7 +935,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startRobinhoodReauth() {
         lifecycleScope.launch {
-            val url = Prefs.baseUrl(this@MainActivity)
+            val url = Prefs.activeUrl(this@MainActivity)
             val user = Prefs.username(this@MainActivity)
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
@@ -885,7 +954,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startEtradeReauth() {
         lifecycleScope.launch {
-            val url = Prefs.baseUrl(this@MainActivity)
+            val url = Prefs.activeUrl(this@MainActivity)
             val user = Prefs.username(this@MainActivity)
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
@@ -907,7 +976,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun completeEtradeReauth(verifier: String) {
         lifecycleScope.launch {
-            val url = Prefs.baseUrl(this@MainActivity)
+            val url = Prefs.activeUrl(this@MainActivity)
             val user = Prefs.username(this@MainActivity)
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
@@ -940,7 +1009,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun postHaltAll() {
         lifecycleScope.launch {
-            val url = Prefs.baseUrl(this@MainActivity)
+            val url = Prefs.activeUrl(this@MainActivity)
             val user = Prefs.username(this@MainActivity)
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
@@ -987,7 +1056,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun postAuto(broker: String, armed: Boolean) {
         lifecycleScope.launch {
-            val url = Prefs.baseUrl(this@MainActivity)
+            val url = Prefs.activeUrl(this@MainActivity)
             val user = Prefs.username(this@MainActivity)
             val pass = Prefs.password(this@MainActivity)
             val pin = Prefs.fingerprint(this@MainActivity)
@@ -1013,5 +1082,9 @@ class MainActivity : AppCompatActivity() {
                 refreshStatus(force = true)
             }
         }
+    }
+
+    private companion object {
+        const val STATE_PAGE = "page"
     }
 }

@@ -17,6 +17,7 @@ object CompanionSetupQr {
         val user: String = "",
         val pass: String = "",
         val fingerprint: String = "",
+        val alt: String = "",
     )
 
     fun parse(raw: String): Setup {
@@ -41,6 +42,7 @@ object CompanionSetupQr {
             user = uri.getQueryParameter("user")?.trim().orEmpty(),
             pass = uri.getQueryParameter("pass").orEmpty(),
             fingerprint = uri.getQueryParameter("fp")?.trim().orEmpty(),
+            alt = uri.getQueryParameter("alt")?.trim().orEmpty(),
         )
     }
 
@@ -55,6 +57,7 @@ object CompanionSetupQr {
             user = obj.optString("user", "").trim(),
             pass = obj.optString("pass", ""),
             fingerprint = obj.optString("fp", "").trim(),
+            alt = obj.optString("alt", "").trim(),
         )
     }
 }

@@ -6,6 +6,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.delay
 import java.util.concurrent.TimeUnit
 
 class ReauthPollWorker(
@@ -13,13 +14,16 @@ class ReauthPollWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        val url = Prefs.baseUrl(applicationContext)
-        val user = Prefs.username(applicationContext)
-        val pass = Prefs.password(applicationContext)
         val pin = Prefs.fingerprint(applicationContext)
         if (pin.isBlank()) return Result.success()
         return try {
-            val status = MonitorApi.fetchStatus(url, user, pass, pin)
+            val status = try {
+                LinkRouter.fetchStatus(applicationContext)
+            } catch (e: MonitorApiException) {
+                if (e.kind != MonitorApiException.KIND_NETWORK) throw e
+                delay(4000)
+                LinkRouter.fetchStatus(applicationContext)
+            }
             val needBrokers = status.brokers.filter { it.value.reauthNeeded }.keys.toList()
             val dd = status.portfolioHeat.ddPaused
             ReauthNotifier.maybeNotifyFromStatus(

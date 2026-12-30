@@ -39,6 +39,17 @@ class SettingsActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         binding.inputUrl.setText(Prefs.baseUrl(this))
+        binding.inputAltUrl.setText(Prefs.altUrl(this))
+        val learned = Prefs.learnedUrls(this)
+        binding.learnedUrls.text = if (learned.isEmpty()) {
+            getString(R.string.learned_urls_none)
+        } else {
+            getString(R.string.learned_urls_title) + "\n" +
+                learned.joinToString("\n") { "${LinkRouter.label(it)} · $it" }
+        }
+        val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "—"
+        binding.settingsVersion.text = getString(R.string.version_label, ver)
+        binding.btnBack.setOnClickListener { finish() }
         binding.inputUser.setText(Prefs.username(this))
         binding.inputPass.setText(Prefs.password(this))
         binding.inputFingerprint.setText(Prefs.fingerprint(this))
@@ -53,6 +64,7 @@ class SettingsActivity : AppCompatActivity() {
                 binding.inputUser.text?.toString().orEmpty(),
                 binding.inputPass.text?.toString().orEmpty(),
                 binding.inputFingerprint.text?.toString().orEmpty(),
+                binding.inputAltUrl.text?.toString().orEmpty(),
             )
             Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
             finish()
@@ -88,7 +100,8 @@ class SettingsActivity : AppCompatActivity() {
         binding.inputUser.setText(setup.user)
         binding.inputPass.setText(setup.pass)
         binding.inputFingerprint.setText(setup.fingerprint)
-        Prefs.save(this, setup.url, setup.user, setup.pass, setup.fingerprint)
+        binding.inputAltUrl.setText(setup.alt)
+        Prefs.save(this, setup.url, setup.user, setup.pass, setup.fingerprint, setup.alt)
         Toast.makeText(this, "Setup imported — tap Save if you edit further", Toast.LENGTH_LONG).show()
     }
 }

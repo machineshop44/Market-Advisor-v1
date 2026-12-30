@@ -5,14 +5,75 @@
     android:layout_height="match_parent"
     android:background="@color/bg">
 
+    <LinearLayout
+        android:id="@+id/topBar"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:background="@color/bg"
+        android:orientation="vertical"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <LinearLayout
+            android:id="@+id/headerRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="16dp"
+            android:paddingTop="12dp"
+            android:paddingBottom="10dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/app_title"
+                    android:textColor="@color/text"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/versionLabel"
+                    style="@style/MA.Label"
+                    android:ellipsize="end"
+                    android:maxLines="1" />
+            </LinearLayout>
+
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSettings"
+                style="@style/MA.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minWidth="0dp"
+                android:minHeight="40dp"
+                android:paddingHorizontal="12dp"
+                android:text="@string/settings"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/border" />
+    </LinearLayout>
+
     <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
         android:id="@+id/swipe"
         android:layout_width="0dp"
         android:layout_height="0dp"
-        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintBottom_toTopOf="@id/tabBar"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent">
+        app:layout_constraintTop_toBottomOf="@id/topBar">
 
         <androidx.core.widget.NestedScrollView
             android:id="@+id/mainScroll"
@@ -21,555 +82,514 @@
             android:clipToPadding="false"
             android:fillViewport="true"
             android:overScrollMode="ifContentScrolls"
-            android:padding="12dp">
+            android:padding="16dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
 
-                <LinearLayout
-                    android:id="@+id/headerRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/title"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="@string/app_name"
-                        android:textColor="@color/text"
-                        android:textSize="22sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/versionLabel"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginEnd="8dp"
-                        android:textColor="@color/accent"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnSettings"
-                        style="@style/Widget.MaterialComponents.Button.TextButton"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:minWidth="0dp"
-                        android:text="@string/settings"
-                        android:textColor="@color/accent" />
-                </LinearLayout>
-
                 <TextView
-                    android:id="@+id/statusLine"
-                    android:layout_width="match_parent"
+                    android:id="@+id/linkPill"
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
+                    android:layout_marginBottom="10dp"
+                    android:background="@drawable/bg_pill_off"
+                    android:fontFamily="sans-serif-medium"
+                    android:maxLines="1"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="5dp"
+                    android:text="@string/link_connecting"
                     android:textColor="@color/muted"
                     android:textSize="12sp" />
 
                 <TextView
-                    android:id="@+id/exitBlockedLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
+                    android:id="@+id/bannerLine"
+                    style="@style/MA.Body"
+                    android:background="@drawable/bg_banner"
+                    android:fontFamily="sans-serif-medium"
+                    android:padding="12dp"
+                    android:text="@string/link_waiting" />
+
+                <TextView
+                    android:id="@+id/statusLine"
+                    style="@style/MA.Body.Muted"
                     android:layout_marginTop="8dp"
-                    android:background="@drawable/bg_card"
-                    android:padding="8dp"
+                    android:layout_marginStart="4dp" />
+
+                <TextView
+                    android:id="@+id/exitBlockedLine"
+                    style="@style/MA.Body"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_alert_danger"
+                    android:padding="12dp"
                     android:textColor="@color/danger"
-                    android:textSize="12sp"
-                    android:textStyle="bold"
                     android:visibility="gone" />
 
                 <TextView
                     android:id="@+id/signalLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_card"
-                    android:padding="8dp"
-                    android:textColor="@color/warn"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/bannerLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:background="@drawable/bg_banner"
-                    android:padding="10dp"
-                    android:textColor="@color/text"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <LinearLayout
-                    android:id="@+id/metricsRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginEnd="4dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_card"
-                        android:orientation="vertical"
-                        android:padding="10dp">
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="@string/combined_equity"
-                            android:textAllCaps="true"
-                            android:textColor="@color/muted"
-                            android:textSize="10sp" />
-
-                        <TextView
-                            android:id="@+id/metricEquity"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="—"
-                            android:textColor="@color/text"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginHorizontal="4dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_card"
-                        android:orientation="vertical"
-                        android:padding="10dp">
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="@string/combined_cash"
-                            android:textAllCaps="true"
-                            android:textColor="@color/muted"
-                            android:textSize="10sp" />
-
-                        <TextView
-                            android:id="@+id/metricCash"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="—"
-                            android:textColor="@color/ok"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="4dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_card"
-                        android:orientation="vertical"
-                        android:padding="10dp">
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="@string/combined_pnl"
-                            android:textAllCaps="true"
-                            android:textColor="@color/muted"
-                            android:textSize="10sp" />
-
-                        <TextView
-                            android:id="@+id/metricPnl"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="—"
-                            android:textColor="@color/text"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/riskRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:orientation="horizontal">
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginEnd="4dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_card"
-                        android:orientation="vertical"
-                        android:padding="10dp">
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="@string/stops_health"
-                            android:textAllCaps="true"
-                            android:textColor="@color/muted"
-                            android:textSize="10sp" />
-
-                        <TextView
-                            android:id="@+id/metricStops"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="—"
-                            android:textColor="@color/text"
-                            android:textSize="14sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="4dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_card"
-                        android:orientation="vertical"
-                        android:padding="10dp">
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="@string/cluster_heat"
-                            android:textAllCaps="true"
-                            android:textColor="@color/muted"
-                            android:textSize="10sp" />
-
-                        <TextView
-                            android:id="@+id/metricClusters"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:ellipsize="end"
-                            android:maxLines="3"
-                            android:text="—"
-                            android:textColor="@color/text"
-                            android:textSize="13sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/heatRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:orientation="horizontal">
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginEnd="4dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_card"
-                        android:orientation="vertical"
-                        android:padding="10dp">
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="@string/open_risk"
-                            android:textAllCaps="true"
-                            android:textColor="@color/muted"
-                            android:textSize="10sp" />
-
-                        <TextView
-                            android:id="@+id/metricRisk"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:ellipsize="end"
-                            android:maxLines="3"
-                            android:text="—"
-                            android:textColor="@color/text"
-                            android:textSize="13sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="4dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_card"
-                        android:orientation="vertical"
-                        android:padding="10dp">
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="@string/shadow_guard"
-                            android:textAllCaps="true"
-                            android:textColor="@color/muted"
-                            android:textSize="10sp" />
-
-                        <TextView
-                            android:id="@+id/metricShadow"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:ellipsize="end"
-                            android:maxLines="3"
-                            android:text="—"
-                            android:textColor="@color/text"
-                            android:textSize="13sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-                </LinearLayout>
-
-                <TextView
-                    android:id="@+id/policyLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_card"
-                    android:ellipsize="end"
-                    android:maxLines="2"
-                    android:padding="8dp"
-                    android:text="—"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp" />
-
-                <TextView
-                    android:id="@+id/walkForwardLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:ellipsize="end"
-                    android:maxLines="2"
-                    android:text="—"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp" />
-
-                <TextView
-                    android:id="@+id/queueLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:ellipsize="end"
-                    android:maxLines="2"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/holdingsLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_card"
-                    android:padding="8dp"
-                    android:text="Holdings: —"
-                    android:textColor="@color/text"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/radarLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:padding="2dp"
-                    android:text="Radar: —"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp" />
-
-                <TextView
-                    android:id="@+id/capitalLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:text="Capital: —"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp" />
-
-                <TextView
-                    android:id="@+id/traderLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:maxLines="6"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/advisorLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_card"
-                    android:padding="8dp"
-                    android:text="—"
-                    android:textColor="@color/muted"
-                    android:textSize="12sp" />
-
-                <LinearLayout
-                    android:id="@+id/dutyOfficerRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:orientation="horizontal">
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnAdvisorApprove"
-                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginEnd="4dp"
-                        android:layout_weight="1"
-                        android:text="@string/advisor_approve_top"
-                        android:textSize="11sp" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnAdvisorReject"
-                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginHorizontal="4dp"
-                        android:layout_weight="1"
-                        android:text="@string/advisor_reject_all"
-                        android:textSize="11sp" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnEodRun"
-                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="4dp"
-                        android:layout_weight="1"
-                        android:text="@string/eod_run"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnHaltAll"
-                    style="@style/Widget.MaterialComponents.Button"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
+                    style="@style/MA.Body"
                     android:layout_marginTop="10dp"
-                    android:backgroundTint="@color/danger"
-                    android:text="@string/halt_all"
-                    android:textColor="@android:color/white" />
-
-                <TextView
-                    android:id="@+id/autoSectionLabel"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="14dp"
-                    android:text="@string/auto_trader_section"
-                    android:textAllCaps="true"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
+                    android:background="@drawable/bg_alert_warn"
+                    android:padding="12dp"
+                    android:textColor="@color/warn"
+                    android:visibility="gone" />
 
                 <LinearLayout
-                    android:id="@+id/brokerControls"
+                    android:id="@+id/contentColumn"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
                     android:orientation="vertical">
 
-                    <include
-                        android:id="@+id/rowRobinhood"
-                        layout="@layout/item_broker_arm"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content" />
-
-                    <include
-                        android:id="@+id/rowCoinbase"
-                        layout="@layout/item_broker_arm"
+                    <!-- Home -->
+                    <LinearLayout
+                        android:id="@+id/pageHome"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp" />
+                        android:orientation="vertical">
 
-                    <include
-                        android:id="@+id/rowEtrade"
-                        layout="@layout/item_broker_arm"
+                        <LinearLayout
+                            android:id="@+id/metricsRow"
+                            style="@style/MA.Card"
+                            android:background="@drawable/bg_card_accent"
+                            android:padding="18dp">
+
+                            <TextView
+                                style="@style/MA.Label"
+                                android:text="@string/combined_equity" />
+
+                            <TextView
+                                android:id="@+id/metricEquity"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:maxLines="1"
+                                android:text="—"
+                                android:textColor="@color/accent_hover"
+                                android:textSize="32sp"
+                                android:textStyle="bold" />
+
+                            <View style="@style/MA.Divider" />
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:orientation="horizontal">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical">
+
+                                    <TextView
+                                        style="@style/MA.Label"
+                                        android:text="@string/combined_cash" />
+
+                                    <TextView
+                                        android:id="@+id/metricCash"
+                                        style="@style/MA.Value"
+                                        android:text="—"
+                                        android:textColor="@color/ok"
+                                        android:textSize="17sp" />
+                                </LinearLayout>
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical">
+
+                                    <TextView
+                                        style="@style/MA.Label"
+                                        android:text="@string/combined_pnl" />
+
+                                    <TextView
+                                        android:id="@+id/metricPnl"
+                                        style="@style/MA.Value"
+                                        android:text="—"
+                                        android:textSize="17sp" />
+                                </LinearLayout>
+                            </LinearLayout>
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/autoSectionLabel"
+                            style="@style/MA.Section"
+                            android:text="@string/auto_trader_section" />
+
+                        <LinearLayout
+                            android:id="@+id/brokerControls"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:orientation="vertical">
+
+                            <include
+                                android:id="@+id/rowRobinhood"
+                                layout="@layout/item_broker_arm"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content" />
+
+                            <include
+                                android:id="@+id/rowCoinbase"
+                                layout="@layout/item_broker_arm"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp" />
+
+                            <include
+                                android:id="@+id/rowEtrade"
+                                layout="@layout/item_broker_arm"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/controlsHint"
+                            style="@style/MA.Body.Muted"
+                            android:layout_marginTop="10dp"
+                            android:layout_marginStart="4dp"
+                            android:text="@string/controls_hint" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="14dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnEodRun"
+                                style="@style/MA.Button"
+                                android:layout_width="0dp"
+                                android:layout_marginEnd="5dp"
+                                android:layout_weight="1"
+                                android:text="@string/eod_run" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnHaltAll"
+                                style="@style/MA.Button.Danger"
+                                android:layout_width="0dp"
+                                android:layout_marginStart="5dp"
+                                android:layout_weight="1"
+                                android:text="@string/halt_all" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- Portfolio -->
+                    <LinearLayout
+                        android:id="@+id/pagePortfolio"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp" />
+                        android:orientation="vertical"
+                        android:visibility="gone">
+
+                        <LinearLayout
+                            android:id="@+id/riskRow"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:baselineAligned="false"
+                            android:orientation="horizontal">
+
+                            <LinearLayout
+                                style="@style/MA.Tile"
+                                android:layout_marginEnd="5dp">
+
+                                <TextView
+                                    style="@style/MA.Label"
+                                    android:text="@string/stops_health" />
+
+                                <TextView
+                                    android:id="@+id/metricStops"
+                                    style="@style/MA.Value"
+                                    android:text="—" />
+                            </LinearLayout>
+
+                            <LinearLayout
+                                style="@style/MA.Tile"
+                                android:layout_marginStart="5dp">
+
+                                <TextView
+                                    style="@style/MA.Label"
+                                    android:text="@string/cluster_heat" />
+
+                                <TextView
+                                    android:id="@+id/metricClusters"
+                                    style="@style/MA.Value"
+                                    android:ellipsize="end"
+                                    android:maxLines="3"
+                                    android:text="—" />
+                            </LinearLayout>
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:id="@+id/heatRow"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:baselineAligned="false"
+                            android:orientation="horizontal">
+
+                            <LinearLayout
+                                style="@style/MA.Tile"
+                                android:layout_marginEnd="5dp">
+
+                                <TextView
+                                    style="@style/MA.Label"
+                                    android:text="@string/open_risk" />
+
+                                <TextView
+                                    android:id="@+id/metricRisk"
+                                    style="@style/MA.Value"
+                                    android:ellipsize="end"
+                                    android:maxLines="4"
+                                    android:text="—" />
+                            </LinearLayout>
+
+                            <LinearLayout
+                                style="@style/MA.Tile"
+                                android:layout_marginStart="5dp">
+
+                                <TextView
+                                    style="@style/MA.Label"
+                                    android:text="@string/shadow_guard" />
+
+                                <TextView
+                                    android:id="@+id/metricShadow"
+                                    style="@style/MA.Value"
+                                    android:ellipsize="end"
+                                    android:maxLines="4"
+                                    android:text="—" />
+                            </LinearLayout>
+                        </LinearLayout>
+
+                        <LinearLayout style="@style/MA.Card">
+
+                            <TextView
+                                style="@style/MA.CardTitle"
+                                android:text="@string/holdings_section" />
+
+                            <TextView
+                                android:id="@+id/holdingsLine"
+                                style="@style/MA.Body"
+                                android:lineSpacingExtra="6dp"
+                                android:text="—" />
+                        </LinearLayout>
+
+                        <LinearLayout style="@style/MA.Card">
+
+                            <TextView
+                                style="@style/MA.CardTitle"
+                                android:text="@string/radar_section" />
+
+                            <TextView
+                                android:id="@+id/radarLine"
+                                style="@style/MA.Body"
+                                android:lineSpacingExtra="6dp"
+                                android:text="—" />
+                        </LinearLayout>
+
+                        <LinearLayout style="@style/MA.Card">
+
+                            <TextView
+                                style="@style/MA.CardTitle"
+                                android:text="@string/desk_section" />
+
+                            <TextView
+                                android:id="@+id/capitalLine"
+                                style="@style/MA.Body"
+                                android:text="—" />
+
+                            <TextView
+                                android:id="@+id/queueLine"
+                                style="@style/MA.Body.Muted"
+                                android:layout_marginTop="8dp"
+                                android:ellipsize="end"
+                                android:maxLines="3"
+                                android:visibility="gone" />
+
+                            <TextView
+                                android:id="@+id/policyLine"
+                                style="@style/MA.Body.Muted"
+                                android:layout_marginTop="8dp"
+                                android:ellipsize="end"
+                                android:maxLines="4"
+                                android:text="—" />
+
+                            <TextView
+                                android:id="@+id/walkForwardLine"
+                                style="@style/MA.Body.Muted"
+                                android:layout_marginTop="8dp"
+                                android:ellipsize="end"
+                                android:maxLines="3"
+                                android:text="—" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- Advisor -->
+                    <LinearLayout
+                        android:id="@+id/pageAdvisor"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone">
+
+                        <LinearLayout style="@style/MA.Card">
+
+                            <TextView
+                                style="@style/MA.CardTitle"
+                                android:text="@string/advisor_section" />
+
+                            <TextView
+                                android:id="@+id/advisorLine"
+                                style="@style/MA.Body"
+                                android:lineSpacingExtra="5dp"
+                                android:text="—" />
+
+                            <LinearLayout
+                                android:id="@+id/dutyOfficerRow"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="14dp"
+                                android:orientation="horizontal">
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btnAdvisorApprove"
+                                    style="@style/MA.Button.Primary"
+                                    android:layout_width="0dp"
+                                    android:layout_marginEnd="5dp"
+                                    android:layout_weight="1"
+                                    android:text="@string/advisor_approve_top" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btnAdvisorReject"
+                                    style="@style/MA.Button"
+                                    android:layout_width="0dp"
+                                    android:layout_marginStart="5dp"
+                                    android:layout_weight="1"
+                                    android:text="@string/advisor_reject_all" />
+                            </LinearLayout>
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:id="@+id/traderCard"
+                            style="@style/MA.Card"
+                            android:visibility="gone">
+
+                            <TextView
+                                style="@style/MA.CardTitle"
+                                android:text="@string/trader_section" />
+
+                            <TextView
+                                android:id="@+id/traderLine"
+                                style="@style/MA.Body.Muted"
+                                android:maxLines="14"
+                                android:ellipsize="end" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- Journal -->
+                    <LinearLayout
+                        android:id="@+id/pageJournal"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone">
+
+                        <LinearLayout style="@style/MA.Card">
+
+                            <TextView
+                                style="@style/MA.CardTitle"
+                                android:text="@string/recent_trades_section" />
+
+                            <TextView
+                                android:id="@+id/recentTradesLine"
+                                style="@style/MA.Body"
+                                android:fontFamily="monospace"
+                                android:lineSpacingExtra="5dp"
+                                android:text="—"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <LinearLayout style="@style/MA.Card">
+
+                            <TextView
+                                style="@style/MA.CardTitle"
+                                android:text="@string/activity_log_section" />
+
+                            <TextView
+                                android:id="@+id/activityLogLine"
+                                style="@style/MA.Body.Muted"
+                                android:fontFamily="monospace"
+                                android:lineSpacingExtra="4dp"
+                                android:text="—"
+                                android:textSize="11sp" />
+                        </LinearLayout>
+                    </LinearLayout>
                 </LinearLayout>
 
                 <TextView
-                    android:id="@+id/controlsHint"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="@string/controls_hint"
-                    android:textColor="@color/muted"
+                    android:id="@+id/footerVersion"
+                    style="@style/MA.Label"
+                    android:layout_marginTop="20dp"
+                    android:gravity="center"
                     android:textSize="11sp" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
-                    android:text="@string/recent_trades_section"
-                    android:textAllCaps="true"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/recentTradesLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_card"
-                    android:fontFamily="monospace"
-                    android:lineSpacingExtra="2dp"
-                    android:padding="10dp"
-                    android:text="—"
-                    android:textColor="@color/text"
-                    android:textSize="11sp" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="14dp"
-                    android:text="@string/activity_log_section"
-                    android:textAllCaps="true"
-                    android:textColor="@color/muted"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/activityLogLine"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:layout_marginBottom="12dp"
-                    android:background="@drawable/bg_card"
-                    android:fontFamily="monospace"
-                    android:lineSpacingExtra="2dp"
-                    android:padding="10dp"
-                    android:text="—"
-                    android:textColor="@color/muted"
-                    android:textSize="10sp" />
-
             </LinearLayout>
         </androidx.core.widget.NestedScrollView>
     </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+    <LinearLayout
+        android:id="@+id/tabBar"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:background="@color/top_bar"
+        android:orientation="vertical"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/border" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:padding="8dp">
+
+            <TextView
+                android:id="@+id/tabHome"
+                style="@style/MA.Tab"
+                android:text="@string/tab_home" />
+
+            <TextView
+                android:id="@+id/tabPortfolio"
+                style="@style/MA.Tab"
+                android:text="@string/tab_portfolio" />
+
+            <TextView
+                android:id="@+id/tabAdvisor"
+                style="@style/MA.Tab"
+                android:text="@string/tab_advisor" />
+
+            <TextView
+                android:id="@+id/tabJournal"
+                style="@style/MA.Tab"
+                android:text="@string/tab_journal" />
+        </LinearLayout>
+    </LinearLayout>
 
     <LinearLayout
         android:id="@+id/setupOverlay"
         android:layout_width="0dp"
         android:layout_height="0dp"
         android:background="@color/bg"
+        android:clickable="true"
+        android:focusable="true"
         android:gravity="center"
         android:orientation="vertical"
         android:padding="24dp"
@@ -579,30 +599,39 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
 
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:text="@string/setup_needed_title"
-            android:textColor="@color/text"
-            android:textSize="20sp"
-            android:textStyle="bold" />
+        <LinearLayout
+            style="@style/MA.Card"
+            android:background="@drawable/bg_card_accent"
+            android:padding="24dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:text="@string/setup_needed_title"
+                android:textColor="@color/text"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+
+            <TextView
+                style="@style/MA.Body.Muted"
+                android:layout_marginTop="10dp"
+                android:gravity="center"
+                android:text="@string/setup_needed_body"
+                android:textSize="14sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnScanSetupQr"
+                style="@style/MA.Button.Primary"
+                android:layout_marginTop="20dp"
+                android:text="@string/scan_setup_qr" />
+        </LinearLayout>
 
         <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:gravity="center"
-            android:text="@string/setup_needed_body"
-            android:textColor="@color/muted"
-            android:textSize="14sp" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnScanSetupQr"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:text="@string/scan_setup_qr" />
+            android:id="@+id/setupVersion"
+            style="@style/MA.Label"
+            android:layout_marginTop="16dp"
+            android:gravity="center" />
     </LinearLayout>
 
 </androidx.constraintlayout.widget.ConstraintLayout>
