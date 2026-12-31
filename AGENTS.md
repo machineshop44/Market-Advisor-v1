@@ -9,3 +9,7 @@ Full report: Andrew has market-advisor-profit-audit-2026-12-31.md. Core findings
 - Rules were tuned on <10-trade anecdotes; no out-of-sample validation of live entry selection. Require shadow/paper evidence (200+ scored proposals, net of fees, vs do-nothing) before promoting any advisor/rule change to live.
 - ollama_shadow.py exists, default off: turn on, score vs cloud advisor; LLM advisor is veto/shadow only until it proves edge. An LLM filtering a zero-correlation signal creates no edge.
 - Do not add features/tuning until edge is demonstrated in shadow data. Fix order: (1) venue+strategy shift (stocks, daily trend), (2) consolidate capital/ticket size, (3) exit geometry matched to actual ranges, (4) reauth discipline so it actually trades, (5) evidence-gated promotion for all changes.
+
+## Note from Andrew (2026-12-30): portable exes not needed
+
+Portable exe builds are not needed for this project — do not maintain or fix portable packaging. The portable zip that exported live broker tokens in plaintext to Google Drive should be removed entirely.
