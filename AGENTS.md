@@ -57,3 +57,13 @@ Strengths: HALT prominence, reauth/DD banners, risk-posture as the primary contr
 
 ### Keep or abandon? — **Keep-but-narrow**
 What it does: multi-broker (Robinhood + Coinbase + E*TRADE) quantitative auto-trading with AI advisor approval, risk rails, PDT/loss guards, web monitor, and Android companion. Alternatives are real but none is a drop-in: **Composer** (no-code strategies, but its own brokerage account), **QuantConnect** (~$60-84/mo live, no Robinhood), **Alpaca** (API broker — you'd still write/maintain the bot), **TradersPost** ($49+/mo webhook router, no advisor/risk logic), Robinhood's own agentic/MCP trading (dedicated walled account, human approval, Robinhood only). Migrating means abandoning two of three brokers, the advisor-approval flow, and years of encoded risk rails — a rewrite, not a switch. Verdict: keep, but narrow hard: freeze new features/brokers until Critical + Important 2-4 are fixed, consider retiring the least-used broker path, and treat gui.py extraction as the enabling work. If the goal ever becomes "just automate one strategy at one broker," Composer/Alpaca would then win on maintenance.
+
+## Ollama shadow model fix (juno, 2026-12-31)
+
+- DONE (code, not installed): shipped default `ollama_shadow_model` changed from `qwen3:8b, gemma3:12b, qwen3:14b` (not installed on Plex PC; 60/60 "model not found") to `llama3.1:8b, qwen3.5:4b` in `Src/gui.py`, `Src/ollama_shadow.py` DEFAULT_MODELS, and `Src/settings.example.json`. The 1.46.18 migration no longer rewrites to the bad list, and an untouched bad-list setting is migrated to the installed pair; user-chosen lists are left alone.
+- DONE: shadow worker checks Ollama `/api/tags` once per batch (`installed_models()`); configured-but-not-installed models are skipped with an error row naming what Ollama actually has, instead of failing every call. Unreachable Ollama falls back to previous behavior. Multi-model keep_alive already 2m.
+- STILL NEEDS WORK — Restart Market Advisor (no open trades) to pick up Andrew's local settings change; rebuild/reinstall to pick up this code fix. Shadow remains veto-only evidence gathering; 27b excluded for RAM (17 GB vs ~18 GB free with Plex).
+
+## New build needed (2026-12-31)
+
+- STILL NEEDS WORK — The 2026-12-31 safe-fix/second-pass changes are on the default branch only; nothing was installed or released. A new build/install (or update from the default branch, for non-packaged apps) is needed before these fixes take effect on Andrew's devices. Verify on-device after installing.
