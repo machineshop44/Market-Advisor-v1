@@ -25,7 +25,7 @@ import requests
 
 DEFAULT_URL = "http://localhost:11434"
 DEFAULT_MODEL = "llama3.1:8b"
-DEFAULT_MODELS = "qwen3:8b, gemma3:12b, qwen3:14b"
+DEFAULT_MODELS = "llama3.1:8b, qwen3.5:4b"
 DEFAULT_TIMEOUT_SEC = 240.0
 MAX_MODELS = 6
 RUN_TAG = "1.46.18"
@@ -118,6 +118,24 @@ def config(settings: dict | None) -> dict:
         "models": models,
         "timeout": max(5.0, min(600.0, timeout)),
     }
+
+
+def installed_models(url: str) -> set[str] | None:
+    """Model names Ollama reports at /api/tags, or None if unreachable.
+
+    Added 2026-12-31: the shipped default named models that were not
+    installed, so every shadow call failed with "model not found" silently.
+    Checking first lets the worker warn/skip instead of burning a call.
+    """
+    try:
+        resp = requests.get(normalize_url(url) + "/api/tags", timeout=5)
+        if resp.status_code >= 400:
+            return None
+        data = resp.json()
+        names = {str(m.get("name") or "") for m in (data.get("models") or []) if isinstance(m, dict)}
+        return {n for n in names if n}
+    except Exception:
+        return None
 
 
 def _num(v: Any) -> float:
@@ -321,6 +339,13 @@ def _run_batch(jobs: list[dict]) -> None:
         for m in job["cfg"].get("models") or [job["cfg"]["model"]]:
             if m not in models:
                 models.append(m)
+    # Warn/skip configured models Ollama does not have installed, instead of
+    # failing every call with "model not found" (2026-12-31).
+    _installed: dict[str, set[str] | None] = {}
+    for job in jobs:
+        u = job["cfg"]["url"]
+        if u not in _installed:
+            _installed[u] = installed_models(u)
     for model in models:
         for job in jobs:
             cfg = job["cfg"]
@@ -330,7 +355,15 @@ def _run_batch(jobs: list[dict]) -> None:
             row = _model_row(job["row"], model, cfg)
             row["ollama_queue_ms"] = int((time.monotonic() - job["queued"]) * 1000)
             key = (cfg["url"], model)
-            if len(wanted) > 1 and _missing.get(key, 0.0) > time.monotonic():
+            _inst = _installed.get(cfg["url"])
+            if _inst is not None and model not in _inst:
+                row["ollama"] = {
+                    "provider": "ollama", "model": model, "verdict": None,
+                    "latency_ms": None,
+                    "error": f"model '{model}' not installed (Ollama has: {', '.join(sorted(_inst)) or 'none'}); fix ollama_shadow_model in settings",
+                }
+                _missing[key] = time.monotonic() + _MISSING_RETRY_SEC
+            elif len(wanted) > 1 and _missing.get(key, 0.0) > time.monotonic():
                 row["ollama"] = {
                     "provider": "ollama", "model": model, "verdict": None,
                     "latency_ms": None, "error": f"model '{model}' not found",

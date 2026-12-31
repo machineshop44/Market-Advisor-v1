@@ -329,3 +329,17 @@ def test_forward_returns_need_entry_bar():
 def test_cli_reports_empty_log(shadow, capsys):
     assert osh.main(["--log", shadow["log"]]) == 0
     assert "No rows yet" in capsys.readouterr().out
+
+
+def test_installed_models_check(monkeypatch):
+    class R:
+        status_code = 200
+        def json(self):
+            return {"models": [{"name": "llama3.1:8b"}, {"name": "qwen3.5:4b"}]}
+    monkeypatch.setattr(osh.requests, "get", lambda url, timeout=None: R())
+    assert osh.installed_models("localhost:11434") == {"llama3.1:8b", "qwen3.5:4b"}
+    def boom(url, timeout=None):
+        raise RuntimeError("down")
+    monkeypatch.setattr(osh.requests, "get", boom)
+    assert osh.installed_models("localhost:11434") is None
+    assert osh.DEFAULT_MODELS == "llama3.1:8b, qwen3.5:4b"

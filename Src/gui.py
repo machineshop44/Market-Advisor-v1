@@ -367,7 +367,7 @@ def load_settings():
         "advisor_ai_xai_live_research": True,
         "ollama_shadow_enabled": False,
         "ollama_shadow_url": "http://localhost:11434",
-        "ollama_shadow_model": "qwen3:8b, gemma3:12b, qwen3:14b",
+        "ollama_shadow_model": "llama3.1:8b, qwen3.5:4b",
         "ollama_shadow_timeout_sec": 240,
         "desk_focus_mode": "auto",
         "desk_focus_broker": "",
@@ -470,10 +470,15 @@ def load_settings():
     except (TypeError, ValueError):
         pass
     # 1.46.18: move the untouched single-model Ollama comparison to the multi-model run.
+    # 2026-12-31: that multi-model default named models not installed on the
+    # Plex PC (60/60 "model not found"); move untouched/bad defaults to the
+    # installed pair. A user-chosen model list is left alone.
     if not defaults.get("_ollama_multi_14618"):
         defaults["_ollama_multi_14618"] = True
         if str(defaults.get("ollama_shadow_model") or "").strip() in ("", "llama3.1:8b"):
-            defaults["ollama_shadow_model"] = "qwen3:8b, gemma3:12b, qwen3:14b"
+            defaults["ollama_shadow_model"] = "llama3.1:8b, qwen3.5:4b"
+    if str(defaults.get("ollama_shadow_model") or "").strip() == "qwen3:8b, gemma3:12b, qwen3:14b":
+        defaults["ollama_shadow_model"] = "llama3.1:8b, qwen3.5:4b"
         if defaults.get("ollama_shadow_timeout_sec") in (120, 120.0, "120"):
             defaults["ollama_shadow_timeout_sec"] = 240
     if defaults.get("interval_crypto", 30) < 30: defaults["interval_crypto"] = 30
@@ -12398,7 +12403,7 @@ class MarketAdvisorGUI(QMainWindow):
         ollama_row.addWidget(self.ollama_shadow_url_edit, 1)
         ollama_row.addWidget(QLabel("Model:"))
         self.ollama_shadow_model_edit = QLineEdit(
-            str(self.settings.get("ollama_shadow_model") or "qwen3:8b, gemma3:12b, qwen3:14b")
+            str(self.settings.get("ollama_shadow_model") or "llama3.1:8b, qwen3.5:4b")
         )
         self.ollama_shadow_model_edit.setToolTip(
             "One or more models, separated by commas. Each must already be pulled with `ollama pull <model>`."
