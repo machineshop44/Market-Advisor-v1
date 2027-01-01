@@ -764,7 +764,12 @@ class ETradeAdapter(BaseBroker):
             try:
                 from zoneinfo import ZoneInfo
                 now_et = datetime.now(ZoneInfo("America/New_York"))
-            except Exception:
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "[etrade_broker] ZoneInfo('America/New_York') failed (%s) — falling back to local system clock (install tzdata)",
+                    e,
+                )
                 now_et = datetime.now()
         except Exception:
             now_et = None

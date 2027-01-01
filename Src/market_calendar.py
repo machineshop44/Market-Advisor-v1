@@ -349,7 +349,12 @@ def equity_event_entry_block(now: datetime | None = None) -> tuple[bool, str]:
         try:
             from zoneinfo import ZoneInfo
             now = datetime.now(ZoneInfo("America/New_York"))
-        except Exception:
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(
+                "[market_calendar] ZoneInfo('America/New_York') failed (%s) — event block check skipped (install tzdata)",
+                e,
+            )
             return False, ""
     d = now.date()
     t = time(now.hour, now.minute, now.second)

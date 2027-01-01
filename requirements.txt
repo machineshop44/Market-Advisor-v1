@@ -1,12 +1,14 @@
-keyring
-PyQt5
-yfinance
-pandas
-robin_stocks
-coinbase-advanced-py
-finvizfinance
-requests
-requests-oauthlib
-cryptography
-qrcode[pil]
-Pillow
+# Pinned to latest non-breaking releases (verified 2027-01-01; no prior lockfile in repo).
+keyring==25.7.0
+PyQt5==5.15.13
+yfinance==1.9.0
+pandas==3.1.2
+robin_stocks==3.4.0
+coinbase-advanced-py==1.8.4
+finvizfinance==1.7.1
+requests==2.34.2
+requests-oauthlib==2.0.0
+cryptography==51.0.1
+qrcode[pil]==8.3.1
+Pillow==13.0.0
+tzdata==2026.6; sys_platform == 'win32'

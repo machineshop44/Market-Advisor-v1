@@ -35,10 +35,21 @@ DEFAULT_CASH_SETTLEMENT_EQUITY = 2000.0  # RH margin minimum — below = treat a
 
 
 def _et_now(ts: Optional[float] = None) -> datetime:
+    import logging
+    t = ts or time.time()
     if ZoneInfo is None:
-        return datetime.utcfromtimestamp(ts or time.time())
-    dt = datetime.fromtimestamp(ts or time.time(), tz=ZoneInfo("America/New_York"))
-    return dt
+        logging.getLogger(__name__).warning(
+            "[pdt_guard] zoneinfo unavailable — falling back to UTC instead of America/New_York (install tzdata)"
+        )
+        return datetime.utcfromtimestamp(t)
+    try:
+        return datetime.fromtimestamp(t, tz=ZoneInfo("America/New_York"))
+    except Exception as e:
+        logging.getLogger(__name__).warning(
+            "[pdt_guard] ZoneInfo('America/New_York') failed (%s) — falling back to UTC (install tzdata)",
+            e,
+        )
+        return datetime.utcfromtimestamp(t)
 
 
 def _day_key(ts: Optional[float] = None) -> str:

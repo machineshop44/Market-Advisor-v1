@@ -421,6 +421,10 @@ def midnight_et_epoch(now_ts: Optional[float] = None) -> float:
         if now >= end:
             end = end + timedelta(days=1)
         return end.timestamp()
-    except Exception:
-        # Fallback: ~24h from now
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(
+            "[etrade_client] ZoneInfo('America/New_York') failed (%s) — falling back to +24h expiry (install tzdata)",
+            e,
+        )
         return (now_ts or time.time()) + 24 * 3600

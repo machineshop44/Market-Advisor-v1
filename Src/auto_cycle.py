@@ -2207,7 +2207,12 @@ def etrade_entry_near_flatten_block(now_et=None, settings=None) -> tuple[bool, s
             from datetime import datetime
             from zoneinfo import ZoneInfo
             now_et = datetime.now(ZoneInfo("America/New_York"))
-        except Exception:
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(
+                "[auto_cycle] ZoneInfo('America/New_York') failed (%s) — EOD flatten entry gate skipped (install tzdata)",
+                e,
+            )
             return False, ""
     try:
         from market_calendar import regular_close_hour
@@ -2239,7 +2244,12 @@ def etrade_reauth_quiet(now_et=None, settings=None) -> bool:
             from datetime import datetime
             from zoneinfo import ZoneInfo
             now_et = datetime.now(ZoneInfo("America/New_York"))
-        except Exception:
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(
+                "[auto_cycle] ZoneInfo('America/New_York') failed (%s) — reauth quiet check skipped (install tzdata)",
+                e,
+            )
             return False
     from datetime import timedelta
 

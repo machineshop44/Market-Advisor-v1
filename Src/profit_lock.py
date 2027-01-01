@@ -59,11 +59,22 @@ def save() -> None:
 
 
 def _day_key(ts: Optional[float] = None) -> str:
+    import logging
     from datetime import datetime
     t = ts or time.time()
     if ZoneInfo is None:
+        logging.getLogger(__name__).warning(
+            "[profit_lock] zoneinfo unavailable — falling back to UTC instead of America/New_York (install tzdata)"
+        )
         return datetime.utcfromtimestamp(t).strftime("%Y-%m-%d")
-    return datetime.fromtimestamp(t, tz=ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    try:
+        return datetime.fromtimestamp(t, tz=ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    except Exception as e:
+        logging.getLogger(__name__).warning(
+            "[profit_lock] ZoneInfo('America/New_York') failed (%s) — falling back to UTC (install tzdata)",
+            e,
+        )
+        return datetime.utcfromtimestamp(t).strftime("%Y-%m-%d")
 
 
 def _cfg(settings: Optional[dict]) -> tuple[bool, float, float]:

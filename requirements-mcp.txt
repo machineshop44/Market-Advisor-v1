@@ -1,1 +1,2 @@
-mcp>=1.2.0
+# Pinned to latest non-breaking 1.x release matching mcp>=1.2.0 (verified 2027-01-01, 0 OSV vulns).
+mcp==1.30.0

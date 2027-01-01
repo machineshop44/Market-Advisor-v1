@@ -1058,7 +1058,12 @@ def crypto_overnight_entry_ok(settings=None, now=None):
     try:
         from zoneinfo import ZoneInfo
         d = now or datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(
+            "[scoring] ZoneInfo('America/New_York') failed (%s) — falling back to local clock (install tzdata)",
+            e,
+        )
         d = now or datetime.now()
     if lo <= d.hour < hi:
         return False, f"DO NOT BUY (Crypto overnight {lo:02d}:00–{hi:02d}:00 ET — no edge after fees)"
@@ -1300,7 +1305,12 @@ def _is_et_weekend(now=None) -> bool:
     try:
         from zoneinfo import ZoneInfo
         d = now or datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(
+            "[scoring] ZoneInfo('America/New_York') failed (%s) — falling back to local clock (install tzdata)",
+            e,
+        )
         d = now or datetime.now()
     return d.weekday() >= 5
 
@@ -2005,7 +2015,12 @@ def _local_day_key():
     try:
         from zoneinfo import ZoneInfo
         return datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
-    except Exception:
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(
+            "[scoring] ZoneInfo('America/New_York') failed (%s) — falling back to local date (install tzdata)",
+            e,
+        )
         return datetime.now().strftime("%Y-%m-%d")
 
 
