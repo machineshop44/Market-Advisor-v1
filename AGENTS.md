@@ -67,3 +67,78 @@ What it does: multi-broker (Robinhood + Coinbase + E*TRADE) quantitative auto-tr
 ## New build needed (2026-12-31)
 
 - STILL NEEDS WORK — The 2026-12-31 safe-fix/second-pass changes are on the default branch only; nothing was installed or released. A new build/install (or update from the default branch, for non-packaged apps) is needed before these fixes take effect on Andrew's devices. Verify on-device after installing.
+
+## Jan 1, 2027 (side projects)
+
+### Done (code on `master`, commit `0b5a3f8`) — rebuild/reinstall needed to take effect
+All four safe fixes below are committed on `master` only; nothing on the PC or installed app was touched or rebuilt. A new build/install is required before these take effect.
+
+1. **Robinhood crypto double-order bug fixed (`Src/broker.py`, AGENTS.md Dec 30 #2):**
+   - Added `_rh_find_crypto_order_by_ref_id` and `_rh_submit_crypto_market_order_safe` (modeling Freqtrade/Hummingbot idempotent order submission and E*TRADE's fail-closed pattern).
+   - Both `place_buy_order` and `place_sell_order` now generate one client `ref_id` and reuse it across attempts.
+   - If the first request returns `None` (e.g. HTTP timeout after Robinhood accepted the order), the app sleeps 0.45s and reconciles recent/open crypto orders by `ref_id` before any retry. If a match is found, it adopts that order ID without re-firing. If the lookup fails, or if the single retry also returns `None` with no match, it logs a loud `WARNING` and returns `"Fail: Order state unknown ..."` instead of blindly placing a duplicate order.
+2. **Dependencies pinned (`requirements.txt`, `requirements-mcp.txt`, Dec 30 #5):**
+   - No prior lockfile or PyInstaller build version list existed in the repo, so all 12 runtime packages in `requirements.txt` and `mcp` in `requirements-mcp.txt` (`mcp==1.30.0`, latest non-breaking 1.x release) were pinned to the latest non-breaking PyPI releases as of 2027-01-01.
+   - Audited all 14 pinned versions against OSV.dev PyPI advisories: 13/14 have 0 known vulnerabilities; `Pillow==13.0.0` is the latest release (1 unpatched upstream advisory `GHSA-rr9w-vmjp-9cg9`, far safer than 12.x).
+   - No GitHub Actions CI (`.github/workflows`) exists in this repo yet, so no CI `pip-audit` step was added; add `pip-audit -r requirements.txt -r requirements-mcp.txt` when CI is set up.
+3. **Windows `tzdata` + loud timezone fallback logging (`requirements.txt`, `Src/pdt_guard.py`, `Src/profit_lock.py`, `Src/etrade_client.py`, `Src/etrade_broker.py`, `Src/market_calendar.py`, `Src/scoring.py`, `Src/auto_cycle.py`, Dec 30 #6):**
+   - Added `tzdata==2026.6; sys_platform == 'win32'` to `requirements.txt`.
+   - Replaced silent UTC / local-clock / silent-skip fallbacks when `ZoneInfo("America/New_York")` fails with loud `WARNING` logs naming the module and `(install tzdata)`.
+4. **Money-path warning logging (`Src/broker.py`, Dec 30 #11):**
+   - Replaced bare/silent `except Exception: pass` and silent error returns in Robinhood and Coinbase `confirm_order`, `dust_balance`, `_rh_equity_qty_pair`, `_live_sellable_qty`, `_order_filled_value`, `close_position` fallback, and holdings mark-price paths with `_log.warning(...)` including broker, ticker, and order ID context. Control flow and return values are unchanged.
+5. **Tests (`tests/test_14620_safe_fixes.py`):**
+   - Added 11 unit tests covering all four fixes. Verified `131 passed, 2 skipped, 0 failed` across broker, auto-cycle, scoring, audit, and pentest suites (3 PyQt5 GUI test files require PyQt5 in the test environment).
+
+### Local installed-app note (Jan 1, 2027)
+- The installed app's local `settings.json` now has `"ollama_shadow_model": "llama3.1:8b, qwen3.5:4b"`, confirmed after the 4:14 PM ET restart on Jan 1, 2027.
+
+### Settings switch reference (verified from code — no code changes made)
+| Setting | What it actually does in code | Effect on ALREADY-HELD positions |
+|---|---|---|
+| `coinbase_live_trading: false` | Blocks **all** Coinbase orders via `_orders_allowed()` (`Src/broker.py:2391`) — buys, sells, stops, and dust cleanup. | **STRANDS THEM.** App cannot sell or place/manage stops on open Coinbase coins while `false`. |
+| `etrade_live_trading: false` | When `etrade_environment == "live"`, blocks **all** E*TRADE orders via `_orders_allowed()` (`Src/etrade_broker.py:713`) — buys, sells, stops, and dust cleanup. | **STRANDS THEM.** App cannot sell or manage stops on open E*TRADE stocks while `false`. |
+| `paper_mode: true` | Switches the entire app to a virtual sandbox (`sandbox_cash` / `sandbox_holdings`, `Src/gui.py:2871-2960`). Live brokers are not traded at all. | **STRANDS THEM.** Live broker positions are ignored; close or manage them manually at the broker first. |
+| Disarming a broker (Auto-Trade OFF) with `manage_exits_when_disarmed: true` | Stops all new buys on that broker while keeping the exit/stop loop active (`Src/gui.py:15319-15330`). | **SAFE — STILL MANAGED.** Existing positions keep their stops and exit rules. |
+| `allocation_pct_crypto` | Sets target % of equity per crypto trade. **Gotcha:** the Settings UI spinbox enforces a `0.5%` minimum (`Src/gui.py:12775`), so saving Settings in the UI resets `0` back to `0.5`. | Does not affect exits/stops, but **not reliable** as a crypto kill switch. |
+| Robinhood crypto toggle | **Does not exist** as a dedicated key. **Gotcha:** `max_crypto_cluster_positions: 0` means **UNLIMITED (cap OFF)** (`Src/scoring.py:3240`), NOT zero crypto! | Use `crypto_overnight_block` below instead to block new crypto entries cleanly on both Robinhood and Coinbase. |
+| `crypto_overnight_block: true` + `crypto_overnight_block_hours: "0-24"` | Blocks **all new crypto buys** 24/7 on **both Robinhood and Coinbase** (`Src/scoring.py:1051-1065`). | **SAFE — STILL MANAGED.** Only gates new buys; existing crypto positions still get exits and stops. |
+| Extended-hours toggle | **Does not exist** in `settings.json`. `supports_extended_hours = True` is hardcoded on Robinhood and E*TRADE (E*TRADE only auto-defers after error 30 unsigned disclosure). | Requires a future code change (or signing E*TRADE's extended-hours disclosure). |
+| 16:00 ET entry block | **Does not exist** as a 16:00–17:00 ET block. Closest key is `et_no_entry_before_flatten_min` (default `60`), which only blocks E*TRADE entries in the last 60m before the 15:50 ET flatten (14:50–16:00 ET). | Blocking 16:00 ET after-hours entries requires a future code change. |
+| `risk_posture: "balanced"` + `auto_scale_growth: false` | Stops the app from auto-forcing `"growth"` mode on accounts under $500 (`Src/scoring.py:471-509`). Restores normal profit targets (`exit_roi_scale: 1.0` instead of `0.80`) and trailing-stop arming (`ttp_arm_scale: 1.0` instead of `0.75`). | **SAFE — STILL MANAGED.** Applies cleanly to open positions and stops cutting stock winners short. |
+
+### Ready-to-apply settings (needs Andrew's OK; apply only while the app is closed)
+
+**(a) Turn short-term crypto OFF (keeps existing crypto exits/stops working — nothing stranded):**
+In `settings.json` (while Market Advisor is fully closed):
+- `"crypto_overnight_block": true`
+- `"crypto_overnight_block_hours": "0-24"`
+- *(Optional, recommended alongside this to fix stock win/loss asymmetry):* `"auto_scale_growth": false`, `"risk_posture": "balanced"`
+- *(Only set `"coinbase_live_trading": false` AFTER Coinbase holds zero open positions.)*
+- **How to undo:** Set `"crypto_overnight_block_hours": "0-6"` (and if changed, `"auto_scale_growth": true`).
+
+**(b) Switch to Paper Mode / Pause Live Trading:**
+- **If ANY live positions are currently open:** Do **not** set `paper_mode: true` yet (it would strand them). Instead keep `"paper_mode": false`, ensure `"manage_exits_when_disarmed": true`, and leave Auto-Trade **disarmed** on every broker so existing positions exit safely while zero new buys fire.
+- **Once all live positions are flat (0 open holdings):** Set `"paper_mode": true` in `settings.json` while closed.
+- **How to undo:** Set `"paper_mode": false` while closed (or re-arm Auto-Trade in the app).
+
+### Stocks-first daily-trend strategy research plan (plan only — no code changes)
+1. **What comparable bots do (Freqtrade, QuantConnect, Alpaca daily-trend templates):**
+   - Trade **liquid US equities/ETFs only** on **daily bars** (where round-trip friction is ~0.05–0.20%, vs ~1.9% on fast crypto).
+   - Use slow trend-following entries (e.g., price above 50/200-day SMA or 20-day Donchian breakout with volume/regime confirmation) rather than delayed intraday MACD/RSI chasing.
+   - Size stops and trailing exits to actual daily volatility (e.g., 1.5–2.0× daily ATR stop, let winners run past 2–3R instead of shrinking targets on small accounts).
+   - Trade regular market hours only (skip 16:00 ET / thin extended-hours whipsaws) and consolidate capital at **one stock broker** so ticket sizes clear minimums cleanly.
+2. **Evidence-gated shadow validation before any live dollars:**
+   - Implement as a **shadow-only** scorer/logger first (zero live order routing changes).
+   - Collect **200+ scored proposals** out-of-sample (walk-forward / paper-shadow) across multiple market weeks.
+   - Score every proposal **net of realistic fees and slippage** against two baselines: **do-nothing (0%)** and **approve-all** (plus Ollama shadow veto comparison).
+   - **Promotion gate:** Only consider moving to live if shadow data shows positive net expectancy, profit factor > 1.2, and statistically meaningful lift over do-nothing across 200+ proposals.
+
+### Still needs doing
+- **Rebuild & reinstall** Market Advisor from `master` so the Dec 31 Ollama fix and Jan 1 safe fixes (`0b5a3f8`) take effect on the PC.
+- **Andrew's call on local settings** above (short-term crypto off, stop growth auto-scale, pause live / paper mode).
+- **Remaining code-audit items (not yet fixed):**
+  - Dec 30 #3: Extended-hours fractional-buy fallback fail-closed (`Src/broker.py:1577-1640`).
+  - Dec 30 #4: Coinbase `live_trading_enabled` default `False` instead of `True` (`Src/broker.py:2361,2376`, `Src/gui.py:14992,15052`).
+  - Dec 30 #8: `Src/working_orders.py` atomic temp-file + `os.replace` + broker open-order reconciliation.
+  - Dec 30 #9 & #12: Android companion Keystore/HTTPS hardening & companion QR password exposure.
+  - Dec 31 live-data items: E*TRADE holdings reconciliation before sells (ghost sells), explicit extended-hours toggle + 16:00 ET entry block, Groq model fix, `monitor_allowed_cidrs` LAN/localhost restriction, and `gui.py` modular extraction.
