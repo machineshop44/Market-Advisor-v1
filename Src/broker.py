@@ -5,10 +5,38 @@ import random
 import pickle
 import logging
 import importlib
+import re as _re
 from uuid import uuid4
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
 _log = logging.getLogger(__name__)
+
+try:
+    import entry_safety as _entry_safety
+except Exception:  # pragma: no cover - older installs without the module
+    _entry_safety = None
+
+_SECRET_PATTERNS = (
+    # Authorization: Bearer <token> / Bearer <token>
+    (_re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)\S+"), r"\1<redacted>"),
+    (_re.compile(r"(?i)(bearer\s+)\S+"), r"\1<redacted>"),
+    # key=value style secrets in exception text / URLs
+    (_re.compile(
+        r"(?i)((?:api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|"
+        r"oauth[_-]?token|oauth[_-]?secret|password|passwd|secret|token)"
+        r"\s*[:=]\s*)[^\s&,;'\"]+"), r"\1<redacted>"),
+)
+
+
+def _safe_exc(e, limit=300):
+    """Exception text safe for money-path logs: redact credential-shaped
+    substrings (broker SDK exceptions can echo auth headers / signed URLs)
+    and bound the length. Order ids / tickers / ref_ids are not secrets
+    and stay visible for reconciliation."""
+    text = str(e) if str(e).strip() else repr(e)
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text[:limit]
 
 try:
     from crypto_symbols import KNOWN_CRYPTOS, is_known_crypto
@@ -176,6 +204,28 @@ class BaseBroker:
         self.supports_protective_stops = False
         self.requires_daily_reauth = False
         self.min_equity_notional = 1.0
+
+    def _entry_safety_skip(self, *, is_crypto=False, use_ext_hours=None,
+                           market_hours=None, session_label=None):
+        """Off-by-default entry safety switches (entry_safety.py).
+
+        Returns a skip reason string, or None to proceed. Entry path
+        only -- sells/exits/stops must never call this. With both
+        switches off (the default) this always returns None.
+        """
+        if _entry_safety is None:
+            return None
+        try:
+            blocked, why = _entry_safety.check_entry_safety(
+                is_crypto=is_crypto,
+                session_label=session_label,
+                use_ext_hours=use_ext_hours,
+                market_hours=market_hours,
+            )
+        except Exception as e:  # never let the safety check crash a buy
+            _log.warning("[entry_safety] check failed (%s) -- proceeding", _safe_exc(e))
+            return None
+        return why if blocked else None
 
     def login(self, credentials): raise NotImplementedError
     def logout(self): raise NotImplementedError
@@ -875,7 +925,7 @@ class RobinhoodAdapter(BaseBroker):
                                     if mp is not None and float(mp) > 0:
                                         mark = float(mp)
                             except Exception as e:
-                                _log.warning("[Robinhood] crypto mark quote failed for %s: %s", symbol, e)
+                                _log.warning("[Robinhood] crypto mark quote failed for %s: %s", symbol, _safe_exc(e))
 
                         avg_cost = _rh_crypto_avg_cost(pos, qty, mark_price=mark)
                         
@@ -1096,7 +1146,7 @@ class RobinhoodAdapter(BaseBroker):
         except Exception as e:
             _log.warning(
                 "[Robinhood] crypto order reconciliation failed for %s %s ref_id=%s: %s",
-                side, ticker, ref_id, e,
+                side, ticker, ref_id, _safe_exc(e),
             )
             return "error", None
         if not isinstance(orders, list):
@@ -1106,8 +1156,13 @@ class RobinhoodAdapter(BaseBroker):
             )
             return "error", None
         target = str(ref_id)
-        for o in orders[:50]:
-            if isinstance(o, dict) and str(o.get("ref_id") or "") == target and o.get("id"):
+        # Scan the whole returned list: truncating to the first N can miss
+        # the just-placed order if the API returns oldest-first or the
+        # account has many orders, and a miss here is what allows a retry.
+        # A ref_id match counts even without an id yet -- the caller treats
+        # that as state-unknown rather than re-firing.
+        for o in orders:
+            if isinstance(o, dict) and str(o.get("ref_id") or "") == target:
                 return "found", o
         return "not_found", None
 
@@ -1124,39 +1179,77 @@ class RobinhoodAdapter(BaseBroker):
         Returns (res_or_none, state_unknown: bool).
         """
         ref_id = str(uuid4())
-        res = self._rh_crypto_market_order(
-            side, ticker, qty_str, collar_pct=collar_pct, ref_id=ref_id
-        )
+        try:
+            res = self._rh_crypto_market_order(
+                side, ticker, qty_str, collar_pct=collar_pct, ref_id=ref_id
+            )
+        except Exception as e:
+            # A raised timeout can still mean Robinhood accepted the order.
+            # Reconcile by ref_id; never retry after an exception, because
+            # "not in the list yet" may just be visibility lag.
+            _log.warning(
+                "[Robinhood] crypto %s %s (qty=%s, ref_id=%s) raised (%s) -- "
+                "reconciling before deciding",
+                side, ticker, qty_str, ref_id, _safe_exc(e),
+            )
+            status, match = self._rh_find_crypto_order_by_ref_id(
+                ref_id, ticker=ticker, side=side
+            )
+            if status == "found" and match.get("id"):
+                return match, False
+            return None, True
         if res is not None:
             return res, False
 
-        # Empty response — RH may have accepted the order before timing out.
-        time.sleep(0.45)
-        status, match = self._rh_find_crypto_order_by_ref_id(ref_id, ticker=ticker, side=side)
-        if status == "found":
+        # Empty response -- RH may have accepted the order before timing out.
+        # Poll the order list a few times before concluding "not placed":
+        # a single check 0.45s after submit can miss a just-accepted order.
+        status, match = "not_found", None
+        for _poll in range(3):
+            time.sleep(0.45)
+            status, match = self._rh_find_crypto_order_by_ref_id(
+                ref_id, ticker=ticker, side=side
+            )
+            if status != "not_found":
+                break
+        if status == "found" and match.get("id"):
             _log.warning(
                 "[Robinhood] crypto %s %s (qty=%s, ref_id=%s) returned empty response but "
-                "reconciled existing order id=%s — skipping retry",
+                "reconciled existing order id=%s -- skipping retry",
                 side, ticker, qty_str, ref_id, match.get("id"),
             )
             return match, False
-        if status == "error":
+        if status != "not_found":
+            # "error", or a ref_id match with no id yet: state is unknown.
             _log.warning(
                 "[Robinhood] crypto %s %s (qty=%s, ref_id=%s) returned empty response and "
-                "order check failed — returning order state unknown (no retry)",
+                "order check did not confirm absence -- returning order state unknown (no retry)",
                 side, ticker, qty_str, ref_id,
             )
             return None, True
 
-        # Confirmed not present on Robinhood — one idempotent retry with the SAME ref_id.
-        res = self._rh_crypto_market_order(
-            side, ticker, qty_str, collar_pct=collar_pct, ref_id=ref_id
-        )
+        # Confirmed not present on Robinhood -- one idempotent retry with the SAME ref_id.
+        try:
+            res = self._rh_crypto_market_order(
+                side, ticker, qty_str, collar_pct=collar_pct, ref_id=ref_id
+            )
+        except Exception as e:
+            _log.warning(
+                "[Robinhood] crypto %s %s (qty=%s, ref_id=%s) retry raised (%s) -- "
+                "returning order state unknown",
+                side, ticker, qty_str, ref_id, _safe_exc(e),
+            )
+            status, match = self._rh_find_crypto_order_by_ref_id(
+                ref_id, ticker=ticker, side=side
+            )
+            if status == "found" and match.get("id"):
+                return match, False
+            return None, True
         if res is not None:
             return res, False
 
         status2, match2 = self._rh_find_crypto_order_by_ref_id(ref_id, ticker=ticker, side=side)
-        if status2 == "found":
+        if status2 == "found" and match2.get("id"):
             _log.warning(
                 "[Robinhood] crypto %s %s (qty=%s, ref_id=%s) retry returned empty response "
                 "but reconciled existing order id=%s",
@@ -1165,7 +1258,7 @@ class RobinhoodAdapter(BaseBroker):
             return match2, False
         _log.warning(
             "[Robinhood] crypto %s %s (qty=%s, ref_id=%s) returned empty response after retry "
-            "— returning order state unknown",
+            "-- returning order state unknown",
             side, ticker, qty_str, ref_id,
         )
         return None, True
@@ -1181,7 +1274,7 @@ class RobinhoodAdapter(BaseBroker):
         try:
             positions = r.crypto.get_crypto_positions()
         except Exception as e:
-            _log.warning("[Robinhood] dust_balance crypto positions failed for %s: %s", clean, e)
+            _log.warning("[Robinhood] dust_balance crypto positions failed for %s: %s", clean, _safe_exc(e))
             return None
         if not isinstance(positions, list):
             return None
@@ -1564,6 +1657,12 @@ class RobinhoodAdapter(BaseBroker):
     def place_buy_order(self, ticker, asset_type, price, trade_dollars, offset_pct, use_ext_hours,
                         market_hours="regular_hours", allow_fractional=True):
         is_crypto = "crypto" in asset_type.lower() or is_known_crypto(ticker)
+        _skip = self._entry_safety_skip(
+            is_crypto=is_crypto, use_ext_hours=use_ext_hours,
+            market_hours=market_hours,
+        )
+        if _skip:
+            return f"Skipped: {_skip}", 0.0, None
         if is_crypto:
             inc, min_qty = self._get_crypto_order_limits(ticker)
             d_inc = Decimal(str(inc))
@@ -1677,6 +1776,11 @@ class RobinhoodAdapter(BaseBroker):
         if str(market_hours) == "all_day_hours":
             allow_fractional = False
         if allow_fractional:
+            # Dec 30 audit #3: only a definitive rejection dict may fall
+            # through to the whole-share limit below. None / non-dict /
+            # exception can mean the fractional order was accepted before
+            # the response was lost -- falling through would double-buy.
+            frac_unknown = False
             try:
                 want_ext = bool(use_ext_hours or market_hours == "extended_hours")
                 if want_ext:
@@ -1707,11 +1811,27 @@ class RobinhoodAdapter(BaseBroker):
                     suffix = " Ext" if want_ext else ""
                     return f"Buy Fractional{suffix} {tag} ({trade_dollars:.2f})", trade_dollars, oid
                 frac_err = str(res)
+                if not isinstance(res, dict):
+                    frac_unknown = True
             except Exception as e:
                 frac_err = str(e)
+                frac_unknown = True
 
             if not use_ext_hours and market_hours == "regular_hours":
                 return f"Fail: {frac_err}", 0.0, None
+
+            if frac_unknown:
+                _log.warning(
+                    "[Robinhood] extended-hours fractional buy %s outcome unknown "
+                    "(%s) -- not falling through to whole-share limit",
+                    ticker, _safe_exc(frac_err),
+                )
+                return (
+                    f"Fail: Order state unknown for RH fractional buy {ticker} "
+                    "(empty/error response; verify on Robinhood before retrying)",
+                    0.0,
+                    None,
+                )
 
             # Extended/overnight fallback: whole-share limit if we can afford 1 share
             qty_to_buy = int(trade_dollars / price) if price > 0 else 0
@@ -1774,7 +1894,7 @@ class RobinhoodAdapter(BaseBroker):
                 try:
                     self.cancel_order(oid, is_crypto=False)
                 except Exception as e:
-                    _log.warning("[Robinhood] cancel_order after rejected overnight buy failed (ticker=%s, order_id=%s): %s", ticker, oid, e)
+                    _log.warning("[Robinhood] cancel_order after rejected overnight buy failed (ticker=%s, order_id=%s): %s", ticker, oid, _safe_exc(e))
                 return (
                     f"Fail: Robinhood rejected the overnight order ({state})",
                     0.0,
@@ -1911,7 +2031,7 @@ class RobinhoodAdapter(BaseBroker):
                     if qty > 0:
                         return float(qty), float(qty)
         except Exception as e:
-            _log.warning("[Robinhood] equity qty lookup failed for %s: %s", clean, e)
+            _log.warning("[Robinhood] equity qty lookup failed for %s: %s", clean, _safe_exc(e))
         return None, None
 
     def _live_sellable_qty(self, ticker, is_crypto):
@@ -1935,7 +2055,7 @@ class RobinhoodAdapter(BaseBroker):
             if _total is not None and _total > 0:
                 return float(_total)
         except Exception as e:
-            _log.warning("[Robinhood] live sellable qty lookup failed for %s (is_crypto=%s): %s", clean, is_crypto, e)
+            _log.warning("[Robinhood] live sellable qty lookup failed for %s (is_crypto=%s): %s", clean, is_crypto, _safe_exc(e))
         return None
 
     @staticmethod
@@ -2346,7 +2466,7 @@ class RobinhoodAdapter(BaseBroker):
             except Exception as e:
                 _log.warning(
                     "[Robinhood] confirm_order poll failed (ticker=%s, order_id=%s, is_crypto=%s): %s",
-                    ticker or "?", order_id, is_crypto, e,
+                    ticker or "?", order_id, is_crypto, _safe_exc(e),
                 )
             time.sleep(1.2)
         return False, last_state
@@ -3001,6 +3121,12 @@ class CoinbaseAdapter(BaseBroker):
 
     def place_buy_order(self, ticker, asset_type, price, trade_dollars, offset_pct, use_ext_hours,
                         market_hours="regular_hours", allow_fractional=True):
+        _skip = self._entry_safety_skip(
+            is_crypto=True, use_ext_hours=use_ext_hours,
+            market_hours=market_hours,
+        )
+        if _skip:
+            return f"Skipped: {_skip}", 0.0, None
         if not self.is_connected:
             return "Fail: Not connected", 0.0, None
         ok, reason = self._orders_allowed()
@@ -3105,7 +3231,7 @@ class CoinbaseAdapter(BaseBroker):
                 value = size * float(order.get("average_filled_price") or 0)
             return size, value
         except Exception as e:
-            _log.warning("[Coinbase] _order_filled_value failed (order_id=%s): %s", order_id, e)
+            _log.warning("[Coinbase] _order_filled_value failed (order_id=%s): %s", order_id, _safe_exc(e))
             return 0.0, 0.0
 
     def _maker_count(self, key):
@@ -3353,7 +3479,7 @@ class CoinbaseAdapter(BaseBroker):
                 except Exception as e:
                     _log.warning(
                         "[Coinbase] close_position failed for %s (client_order_id=%s), falling back to market_order_sell: %s",
-                        product_id, client_order_id, e,
+                        product_id, client_order_id, _safe_exc(e),
                     )
                 client_order_id = str(int(time.time() * 1000))
 
@@ -3410,7 +3536,7 @@ class CoinbaseAdapter(BaseBroker):
             except Exception as e:
                 _log.warning(
                     "[Coinbase] confirm_order poll failed (ticker=%s, order_id=%s): %s",
-                    ticker or "?", order_id, e,
+                    ticker or "?", order_id, _safe_exc(e),
                 )
             time.sleep(1.2)
         return False, last_state.lower() if last_state else "unknown"

@@ -142,3 +142,71 @@ In `settings.json` (while Market Advisor is fully closed):
   - Dec 30 #8: `Src/working_orders.py` atomic temp-file + `os.replace` + broker open-order reconciliation.
   - Dec 30 #9 & #12: Android companion Keystore/HTTPS hardening & companion QR password exposure.
   - Dec 31 live-data items: E*TRADE holdings reconciliation before sells (ghost sells), explicit extended-hours toggle + 16:00 ET entry block, Groq model fix, `monitor_allowed_cidrs` LAN/localhost restriction, and `gui.py` modular extraction.
+
+## Jan 1, 2027 (entry-safety switches + 0b5a3f8 review) — rebuild/reinstall needed
+
+Context unchanged: profit audit signal ~zero, fees > move, 16:00 ET hour -$15.24,
+356 E*TRADE extended-hours disclosure-unsigned errors. Recommendation stands:
+pause live until shadow proves edge. Nothing below changes strategy, scoring,
+or any live default.
+
+### Verified: commit `0b5a3f8` on `master`
+Exists as claimed (RH crypto idempotent orders, exact dep pins + win32 tzdata,
+loud tz-fallback warnings, money-path warning logging, 11 tests in
+`tests/test_14620_safe_fixes.py`); `ded45eb` on top is AGENTS.md-only.
+Review findings fixed in this pass (below): reconciliation only scanned the
+first 50 orders, a ref_id match without an id fell through to retry, a raised
+exception from the order call bypassed reconciliation entirely, a single
+0.45s order-list check could miss a just-accepted order, and warning logs
+printed raw exception text (broker SDK exceptions can echo auth material).
+
+### Done (code on `master` only; PC/installed app untouched)
+1. **Two OFF-by-default entry-safety switches** (`Src/entry_safety.py`, wired
+   into `place_buy_order` on Robinhood, Coinbase, and E*TRADE -- entry path
+   only; sells/exits/stops/dust cleanup never consult them, so held positions
+   stay managed). Both off = behavior exactly as before (no clock read).
+   - `"block_extended_hours_entries": true` -- no NEW equity entries in
+     EXTENDED (07:00-09:30 / 16:00-20:00 ET) or OVERNIGHT (20:00-07:00 ET).
+     Crypto exempt (no extended session; use `crypto_overnight_block`).
+     This is the alternative to signing E*TRADE's extended-hours disclosure.
+   - `"block_new_entries_after_1600_et": true` -- no NEW entries (equity or
+     crypto) at/after 16:00 ET; pre-market unaffected by this switch alone.
+   - How to enable: add either key to `settings.json` while the app is fully
+     closed (GUI save preserves unknown keys; there is no Settings-UI toggle
+     yet -- gui.py wiring is still needs-doing). Brokers read only these two
+     booleans from `settings.json` (mtime-cached); missing/corrupt file = off.
+     If a switch is ON but the ET clock/session cannot be determined, entries
+     block loudly instead of trading through (install tzdata).
+   - Known limits: paper mode does not consult the switches (paper buys never
+     reach `place_buy_order`); dust top-up buys (`dust_order`) are not gated.
+2. **RH crypto reconciliation hardening** (`Src/broker.py`): scan the whole
+   returned order list (was first 50); ref_id match without id = order state
+   unknown, no retry; exceptions from the order call reconcile by ref_id and
+   never retry; poll the order list up to 3x before concluding "not placed"
+   and using the single same-ref_id retry.
+3. **Dec 30 audit #3 fixed**: extended-hours fractional buy now falls through
+   to the whole-share limit only on a definitive rejection dict. `None` /
+   non-dict / exception = "Fail: Order state unknown", no second order.
+   Tradeoff: a pre-submit exception (quote/instrument lookup) also fails
+   closed that cycle instead of trying the whole-share limit.
+4. **Log redaction** (`_safe_exc` in `Src/broker.py`): money-path warning logs
+   redact Authorization/Bearer/api-key/token/password-shaped substrings and
+   cap length; ticker/order_id/ref_id stay visible for reconciliation.
+5. **Tests** (`tests/test_14621_entry_safety.py`): switch defaults/semantics,
+   settings loader (only the two keys extracted, contents never logged),
+   buy-path-only wiring, reconciliation hardening, fractional fail-closed,
+   redaction. NOT run in the Jan 1 pass that wrote them (static AST syntax
+   check only) -- run `pytest tests/test_14621_entry_safety.py
+   tests/test_14620_safe_fixes.py` on the PC / in CI before relying on them.
+
+### Still needs doing
+- **Rebuild & reinstall** from `master`, restart with no open trades, run the
+  new tests, then Andrew's call: flip either/both switches on in
+  `settings.json` (suggested with the pause-live recommendation:
+  `block_extended_hours_entries` + `block_new_entries_after_1600_et`), sign
+  or skip E*TRADE extended-hours disclosure accordingly.
+- Settings-UI toggles for the two switches in `Src/gui.py` (defaults false),
+  and paper-mode mirroring if shadow/paper evidence should reflect them.
+- Remaining audit items unchanged: Dec 30 #4 Coinbase live default, #8
+  working-orders atomicity, #9/#12 Android/QR, monitor CIDR restriction,
+  E*TRADE ghost-sell reconciliation, Groq model, gui.py extraction.

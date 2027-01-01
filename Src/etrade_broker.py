@@ -812,6 +812,12 @@ class ETradeAdapter(BaseBroker):
                         market_hours="regular_hours", allow_fractional=True, session_label=None):
         if self._reject_crypto(ticker, asset_type):
             return "E*TRADE does not support crypto via API", 0.0, None
+        _skip = self._entry_safety_skip(
+            is_crypto=False, use_ext_hours=use_ext_hours,
+            market_hours=market_hours, session_label=session_label,
+        )
+        if _skip:
+            return f"Skipped: {_skip}", 0.0, None
         ok, reason = self._orders_allowed()
         if not ok:
             return reason, 0.0, None
